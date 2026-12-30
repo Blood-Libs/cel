@@ -12,15 +12,17 @@ priv struct EvalState {
     priv iterations: u64,
     priv depth: u64,
     priv limits: EvalLimits,
+    priv has_extensions: bool,
     priv scopes: Vec<ScopeBinding>,
 }
 
-priv fn EvalState.new(limits: EvalLimits) -> EvalState {
+priv fn EvalState.new(limits: EvalLimits, has_extensions: bool) -> EvalState {
     EvalState {
         steps: 0,
         iterations: 0,
         depth: 0,
         limits,
+        has_extensions,
         scopes: [],
     }
 }
@@ -31,6 +33,17 @@ priv fn EvalState.lookup_scope(st: EvalState, name: str) -> Option<Value> {
         i = i - 1
         if st.scopes[i].name == name {
             return .Some(st.scopes[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn EvalState.lookup_scope_view(st: EvalState, name: str) -> Option<view Value> {
+    let i: u64 = st.scopes.len()
+    while i > 0 {
+        i = i - 1
+        if st.scopes[i].name == name {
+            return .Some(st.scopes[i].value)
         }
     }
     .None
@@ -49,11 +62,25 @@ priv fn EvalState.has_scope(st: EvalState, name: str) -> bool {
 
 /// Evaluate a parsed `Expr` against `ctx` using the provided `CelExtensions` layer.
 pub fn eval_ast(expr: Expr, ctx: Context) -> Value needs { CelExtensions } fails { ExecError } {
-    let st: EvalState = EvalState.new(ctx.limits())
-    eval_expr(expr, ctx, mut st)?
+    eval_ast_with_cache(expr, ctx, [], true)?
 }
 
-priv fn eval_expr(expr: Expr, ctx: Context, mut st: EvalState) -> Value needs { CelExtensions } fails { ExecError } {
+priv fn eval_ast_with_cache(
+    expr: Expr,
+    ctx: Context,
+    regex_cache: [RegexCacheEntry],
+    has_extensions: bool,
+) -> Value needs { CelExtensions } fails { ExecError } {
+    let st: EvalState = EvalState.new(ctx.limits(), has_extensions)
+    eval_expr(expr, ctx, regex_cache, mut st)?
+}
+
+priv fn eval_expr(
+    expr: Expr,
+    ctx: Context,
+    regex_cache: [RegexCacheEntry],
+    mut st: EvalState,
+) -> Value needs { CelExtensions } fails { ExecError } {
     st.steps = st.steps + 1
     if st.steps > st.limits.max_steps {
         fail ExecError.StepBudgetExceeded { limit: st.limits.max_steps }
@@ -63,7 +90,7 @@ priv fn eval_expr(expr: Expr, ctx: Context, mut st: EvalState) -> Value needs { 
     }
     st.depth = st.depth + 1
     let res: Result<Value, ExecError> = try {
-        .Ok(eval_expr_kind(expr, ctx, mut st)?)
+        .Ok(eval_expr_kind(expr, ctx, regex_cache, mut st)?)
     } catch {
         e => .Err(e),
     }
@@ -74,16 +101,21 @@ priv fn eval_expr(expr: Expr, ctx: Context, mut st: EvalState) -> Value needs { 
     }
 }
 
-priv fn eval_expr_kind(expr: Expr, ctx: Context, mut st: EvalState) -> Value needs { CelExtensions } fails { ExecError } {
+priv fn eval_expr_kind(
+    expr: Expr,
+    ctx: Context,
+    regex_cache: [RegexCacheEntry],
+    mut st: EvalState,
+) -> Value needs { CelExtensions } fails { ExecError } {
     match expr.kind {
         .Literal(lit) => eval_literal(lit),
         .Ident(name) => resolve_ident(name, ctx, st)?,
-        .Select(sel) => eval_select(expr, sel, ctx, mut st)?,
-        .Call(call) => eval_call(call, ctx, mut st)?,
+        .Select(sel) => eval_select(expr, sel, ctx, regex_cache, mut st)?,
+        .Call(call) => eval_call(call, ctx, regex_cache, mut st)?,
         .List(elems) => {
             let out: Vec<Value> = Vec.with_capacity(elems.len())
             for e in elems {
-                out.push(eval_expr(e, ctx, mut st)?)
+                out.push(eval_expr(e, ctx, regex_cache, mut st)?)
             }
             Value.List(move out)
         },
@@ -91,9 +123,9 @@ priv fn eval_expr_kind(expr: Expr, ctx: Context, mut st: EvalState) -> Value nee
             let m: CelMap = CelMap.with_capacity(entries.len())
             let check_dup: bool = ctx.error_on_duplicate_map_keys()
             for entry in entries {
-                let kv: Value = eval_expr(entry.key, ctx, mut st)?
+                let kv: Value = eval_expr(entry.key, ctx, regex_cache, mut st)?
                 let key: MapKey = kv.to_map_key()?
-                let val: Value = eval_expr(entry.value, ctx, mut st)?
+                let val: Value = eval_expr(entry.value, ctx, regex_cache, mut st)?
                 if check_dup && m.has_key(key) {
                     fail ExecError.DuplicateKey { key: key.format() }
                 }
@@ -104,12 +136,12 @@ priv fn eval_expr_kind(expr: Expr, ctx: Context, mut st: EvalState) -> Value nee
         .Struct(st_expr) => {
             let s: CelStruct = CelStruct.new(st_expr.type_name)
             for f in st_expr.fields {
-                let v: Value = eval_expr(f.value, ctx, mut st)?
+                let v: Value = eval_expr(f.value, ctx, regex_cache, mut st)?
                 s.set_field(f.name, move v)
             }
             Value.Struct(move s)
         },
-        .Comprehension(comp_box) => eval_comprehension(comp_box.view(), ctx, mut st)?,
+        .Comprehension(comp_box) => eval_comprehension(comp_box.view(), ctx, regex_cache, mut st)?,
     }
 }
 
@@ -156,25 +188,32 @@ priv fn resolve_in_context_or_types(name: str, ctx: Context) -> Option<Value> {
 }
 
 priv fn resolve_ident(name: str, ctx: Context, st: EvalState) -> Value fails { ExecError } {
-    let absolute: bool = name.starts_with(".")
-    let bare: str = if absolute { name[1..name.len()].clone() } else { name.clone() }
-
-    if !absolute {
-        if st.lookup_scope(bare) is .Some(v) {
+    if !name.starts_with(".") {
+        if st.lookup_scope(name) is .Some(v) {
             return move v
         }
-        let cands: Vec<str> = container_candidates(ctx.container(), bare)
+        if context_container_view(ctx).is_empty() {
+            if ctx.get_view(name) is .Some(v) {
+                return v.to_owned()
+            }
+            if resolve_builtin_type(name) is .Some(v) {
+                return move v
+            }
+            fail ExecError.UndeclaredReference { name: name.clone() }
+        }
+        let cands: Vec<str> = container_candidates(context_container_view(ctx), name)
         for cand in cands {
             if resolve_in_context_or_types(cand, ctx) is .Some(v) {
                 return move v
             }
         }
-    } else {
-        if resolve_in_context_or_types(bare, ctx) is .Some(v) {
-            return move v
-        }
+        fail ExecError.UndeclaredReference { name: name.clone() }
     }
 
+    let bare: str = name[1..name.len()].clone()
+    if resolve_in_context_or_types(bare, ctx) is .Some(v) {
+        return move v
+    }
     fail ExecError.UndeclaredReference { name: bare }
 }
 
@@ -192,7 +231,73 @@ priv fn join_segments(segs: [str], count: u64) -> str {
     out
 }
 
-priv fn eval_select(full_expr: Expr, sel: SelectExpr, ctx: Context, mut st: EvalState) -> Value needs { CelExtensions } fails { ExecError } {
+priv fn try_select_nested(v0: Value, inner_field: str, field: str, test_only: bool) -> Option<Result<Value, ExecError>> {
+    match v0 {
+        .Map(m) => {
+            if m.get_exact_view(MapKey.String(inner_field.clone())) is .Some(v1) {
+                let res: Result<Value, ExecError> = try {
+                    .Ok(select_field(v1, field, test_only)?)
+                } catch {
+                    e => .Err(e),
+                }
+                return .Some(move res)
+            }
+            .None
+        },
+        .Struct(s) => {
+            if s.get_field_view(inner_field) is .Some(v1) {
+                let res: Result<Value, ExecError> = try {
+                    .Ok(select_field(v1, field, test_only)?)
+                } catch {
+                    e => .Err(e),
+                }
+                return .Some(move res)
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn eval_select(
+    full_expr: Expr,
+    sel: SelectExpr,
+    ctx: Context,
+    regex_cache: [RegexCacheEntry],
+    mut st: EvalState,
+) -> Value needs { CelExtensions } fails { ExecError } {
+    // Fast zero-copy path for common `a.b` and `a.b.c` selects when no container namespace or dotted vars exist.
+    if context_container_view(ctx).is_empty() && !context_has_dotted(ctx) {
+        let op_view: view Expr = sel.operand.view()
+        if op_view.kind is .Ident(root_name) && !root_name.starts_with(".") {
+            if st.lookup_scope_view(root_name) is .Some(v) {
+                return select_field(v, sel.field, sel.test_only)?
+            }
+            if ctx.get_view(root_name) is .Some(v) {
+                return select_field(v, sel.field, sel.test_only)?
+            }
+        } else if op_view.kind is .Select(inner) && !inner.test_only {
+            let inner_op: view Expr = inner.operand.view()
+            if inner_op.kind is .Ident(root_name) && !root_name.starts_with(".") {
+                if st.lookup_scope_view(root_name) is .Some(v0) {
+                    if try_select_nested(v0, inner.field, sel.field, sel.test_only) is .Some(res) {
+                        match move res {
+                            .Ok(v) => return move v,
+                            .Err(e) => fail e,
+                        }
+                    }
+                } else if ctx.get_view(root_name) is .Some(v0) {
+                    if try_select_nested(v0, inner.field, sel.field, sel.test_only) is .Some(res) {
+                        match move res {
+                            .Ok(v) => return move v,
+                            .Err(e) => fail e,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Check if the select chain spells a qualified name (e.g. `google.protobuf.Timestamp` or `a.b.c`).
     let segs_opt: Option<Vec<str>> = if sel.test_only {
         sel.operand.view().qualified_segments()
@@ -206,12 +311,13 @@ priv fn eval_select(full_expr: Expr, sel: SelectExpr, ctx: Context, mut st: Eval
         if absolute || !st.has_scope(root_bare) {
             // Try longest prefix first (for `google.protobuf.Timestamp` or dotted context keys).
             let k: u64 = segs.len()
+            let cont: view str = context_container_view(ctx)
             while k > 0 {
                 let prefix_name: str = join_segments(segs.view_of(), k)
-                let resolved: Option<Value> = if absolute {
+                let resolved: Option<Value> = if absolute || cont.is_empty() {
                     resolve_in_context_or_types(prefix_name, ctx)
                 } else {
-                    let cands: Vec<str> = container_candidates(ctx.container(), prefix_name)
+                    let cands: Vec<str> = container_candidates(cont, prefix_name)
                     for cand in cands {
                         if resolve_in_context_or_types(cand, ctx) is .Some(v) {
                             break .Some(move v)
@@ -236,7 +342,7 @@ priv fn eval_select(full_expr: Expr, sel: SelectExpr, ctx: Context, mut st: Eval
         }
     }
 
-    let left: Value = eval_expr(sel.operand.view(), ctx, mut st)?
+    let left: Value = eval_expr(sel.operand.view(), ctx, regex_cache, mut st)?
     select_field(left, sel.field, sel.test_only)?
 }
 
@@ -264,9 +370,14 @@ priv fn select_field(left: Value, field: str, test_only: bool) -> Value fails { 
     }
 }
 
-priv fn eval_try(expr: Expr, ctx: Context, mut st: EvalState) -> Result<Value, ExecError> needs { CelExtensions } {
+priv fn eval_try(
+    expr: Expr,
+    ctx: Context,
+    regex_cache: [RegexCacheEntry],
+    mut st: EvalState,
+) -> Result<Value, ExecError> needs { CelExtensions } {
     try {
-        .Ok(eval_expr(expr, ctx, mut st)?)
+        .Ok(eval_expr(expr, ctx, regex_cache, mut st)?)
     } catch {
         e => .Err(e),
     }
@@ -325,9 +436,10 @@ priv fn eval_logical_op(
     lhs_expr: Expr,
     rhs_expr: Expr,
     ctx: Context,
+    regex_cache: [RegexCacheEntry],
     mut st: EvalState,
 ) -> Value needs { CelExtensions } fails { ExecError } {
-    let left_res: Result<Value, ExecError> = eval_try(lhs_expr, ctx, mut st)
+    let left_res: Result<Value, ExecError> = eval_try(lhs_expr, ctx, regex_cache, mut st)
     let left_state: LeftBoolState = match left_res {
         .Ok(.Bool(lb)) => {
             if lb == absorbing {
@@ -343,7 +455,7 @@ priv fn eval_logical_op(
             LeftBoolState.Error(e.clone())
         },
     }
-    let right_res: Result<Value, ExecError> = eval_try(rhs_expr, ctx, mut st)
+    let right_res: Result<Value, ExecError> = eval_try(rhs_expr, ctx, regex_cache, mut st)
     finish_logical(op, absorbing, left_state, right_res)?
 }
 
@@ -435,127 +547,193 @@ priv fn collect_member_arg_types(target: Value, args: [Value]) -> Vec<str> {
     out
 }
 
-priv fn eval_call(call: CallExpr, ctx: Context, mut st: EvalState) -> Value needs { CelExtensions } fails { ExecError } {
+priv fn eval_call(
+    call: CallExpr,
+    ctx: Context,
+    regex_cache: [RegexCacheEntry],
+    mut st: EvalState,
+) -> Value needs { CelExtensions } fails { ExecError } {
     let fn_name: str = call.func_name
     // Special built-in operators (global, no receiver target)
     if call.target is .None {
         if fn_name == OP_CONDITIONAL && call.args.len() == 3 {
-            let cond: Value = eval_expr(call.args[0], ctx, mut st)?
+            let cond: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
             match cond {
-                .Bool(true) => return eval_expr(call.args[1], ctx, mut st)?,
-                .Bool(false) => return eval_expr(call.args[2], ctx, mut st)?,
+                .Bool(true) => return eval_expr(call.args[1], ctx, regex_cache, mut st)?,
+                .Bool(false) => return eval_expr(call.args[2], ctx, regex_cache, mut st)?,
                 other => fail ExecError.no_such_overload(OP_CONDITIONAL, [other.type_name()], false),
             }
         }
         if call.args.len() == 2 {
             if fn_name == OP_LOGICAL_AND {
-                return eval_logical_op(OP_LOGICAL_AND, false, call.args[0], call.args[1], ctx, mut st)?
+                return eval_logical_op(OP_LOGICAL_AND, false, call.args[0], call.args[1], ctx, regex_cache, mut st)?
             }
             if fn_name == OP_LOGICAL_OR {
-                return eval_logical_op(OP_LOGICAL_OR, true, call.args[0], call.args[1], ctx, mut st)?
+                return eval_logical_op(OP_LOGICAL_OR, true, call.args[0], call.args[1], ctx, regex_cache, mut st)?
             }
             if fn_name == OP_EQUALS {
-                let l: Value = eval_expr(call.args[0], ctx, mut st)?
-                let r: Value = eval_expr(call.args[1], ctx, mut st)?
+                let l: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
+                let r: Value = eval_expr(call.args[1], ctx, regex_cache, mut st)?
                 return Value.Bool(cel_eq(l, r))
             }
             if fn_name == OP_NOT_EQUALS {
-                let l: Value = eval_expr(call.args[0], ctx, mut st)?
-                let r: Value = eval_expr(call.args[1], ctx, mut st)?
+                let l: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
+                let r: Value = eval_expr(call.args[1], ctx, regex_cache, mut st)?
                 return Value.Bool(!cel_eq(l, r))
             }
             if fn_name == OP_ADD {
-                let l: Value = eval_expr(call.args[0], ctx, mut st)?
-                let r: Value = eval_expr(call.args[1], ctx, mut st)?
+                let l: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
+                let r: Value = eval_expr(call.args[1], ctx, regex_cache, mut st)?
                 return cel_add(l, r)?
             }
             if fn_name == OP_SUB {
-                let l: Value = eval_expr(call.args[0], ctx, mut st)?
-                let r: Value = eval_expr(call.args[1], ctx, mut st)?
+                let l: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
+                let r: Value = eval_expr(call.args[1], ctx, regex_cache, mut st)?
                 return cel_sub(l, r)?
             }
             if fn_name == OP_MUL {
-                let l: Value = eval_expr(call.args[0], ctx, mut st)?
-                let r: Value = eval_expr(call.args[1], ctx, mut st)?
+                let l: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
+                let r: Value = eval_expr(call.args[1], ctx, regex_cache, mut st)?
                 return cel_mul(l, r)?
             }
             if fn_name == OP_DIV {
-                let l: Value = eval_expr(call.args[0], ctx, mut st)?
-                let r: Value = eval_expr(call.args[1], ctx, mut st)?
+                let l: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
+                let r: Value = eval_expr(call.args[1], ctx, regex_cache, mut st)?
                 return cel_div(l, r)?
             }
             if fn_name == OP_MOD {
-                let l: Value = eval_expr(call.args[0], ctx, mut st)?
-                let r: Value = eval_expr(call.args[1], ctx, mut st)?
+                let l: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
+                let r: Value = eval_expr(call.args[1], ctx, regex_cache, mut st)?
                 return cel_rem(l, r)?
             }
             if fn_name == OP_LESS {
-                let l: Value = eval_expr(call.args[0], ctx, mut st)?
-                let r: Value = eval_expr(call.args[1], ctx, mut st)?
+                let l: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
+                let r: Value = eval_expr(call.args[1], ctx, regex_cache, mut st)?
                 return Value.Bool(cel_cmp(OP_LESS, l, r)? is .Some(.Less))
             }
             if fn_name == OP_LESS_EQUALS {
-                let l: Value = eval_expr(call.args[0], ctx, mut st)?
-                let r: Value = eval_expr(call.args[1], ctx, mut st)?
+                let l: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
+                let r: Value = eval_expr(call.args[1], ctx, regex_cache, mut st)?
                 let ord: Option<Ordering> = cel_cmp(OP_LESS_EQUALS, l, r)?
                 return Value.Bool(ord is .Some(.Less) || ord is .Some(.Equal))
             }
             if fn_name == OP_GREATER {
-                let l: Value = eval_expr(call.args[0], ctx, mut st)?
-                let r: Value = eval_expr(call.args[1], ctx, mut st)?
+                let l: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
+                let r: Value = eval_expr(call.args[1], ctx, regex_cache, mut st)?
                 return Value.Bool(cel_cmp(OP_GREATER, l, r)? is .Some(.Greater))
             }
             if fn_name == OP_GREATER_EQUALS {
-                let l: Value = eval_expr(call.args[0], ctx, mut st)?
-                let r: Value = eval_expr(call.args[1], ctx, mut st)?
+                let l: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
+                let r: Value = eval_expr(call.args[1], ctx, regex_cache, mut st)?
                 let ord: Option<Ordering> = cel_cmp(OP_GREATER_EQUALS, l, r)?
                 return Value.Bool(ord is .Some(.Greater) || ord is .Some(.Equal))
             }
             if fn_name == OP_IN {
-                let l: Value = eval_expr(call.args[0], ctx, mut st)?
-                let r: Value = eval_expr(call.args[1], ctx, mut st)?
+                let l: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
+                // Zero-copy borrow of `ctx` list/map when right operand is an unshadowed identifier
+                if call.args[1].kind is .Ident(rname)
+                    && !rname.starts_with(".")
+                    && context_container_view(ctx).is_empty()
+                    && st.steps < st.limits.max_steps
+                    && st.depth < st.limits.max_depth
+                    && !st.has_scope(rname)
+                {
+                    if ctx.get_view(rname) is .Some(rv) {
+                        st.steps = st.steps + 1
+                        return eval_in(l, rv)?
+                    }
+                }
+                let r: Value = eval_expr(call.args[1], ctx, regex_cache, mut st)?
                 return eval_in(l, r)?
             }
             if fn_name == OP_INDEX {
-                let l: Value = eval_expr(call.args[0], ctx, mut st)?
-                let r: Value = eval_expr(call.args[1], ctx, mut st)?
+                // Zero-copy borrow of `ctx` list/map/struct when container is an unshadowed identifier
+                if call.args[0].kind is .Ident(cname)
+                    && !cname.starts_with(".")
+                    && context_container_view(ctx).is_empty()
+                    && st.steps < st.limits.max_steps
+                    && st.depth < st.limits.max_depth
+                    && !st.has_scope(cname)
+                {
+                    if ctx.get_view(cname) is .Some(cv) {
+                        st.steps = st.steps + 1
+                        let r: Value = eval_expr(call.args[1], ctx, regex_cache, mut st)?
+                        return eval_index(cv, r)?
+                    }
+                }
+                let l: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
+                let r: Value = eval_expr(call.args[1], ctx, regex_cache, mut st)?
                 return eval_index(l, r)?
+            }
+            if fn_name == "matches" && !st.has_extensions {
+                let l: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
+                let r: Value = eval_expr(call.args[1], ctx, regex_cache, mut st)?
+                match (l, r) {
+                    (.String(hay), .String(pat)) => {
+                        return Value.Bool(regex_matches_cached(hay, pat, regex_cache)?)
+                    },
+                    (lv, rv) => fail ExecError.no_such_overload("matches", [lv.type_name(), rv.type_name()], false),
+                }
             }
         }
         if call.args.len() == 1 {
             if fn_name == OP_LOGICAL_NOT {
-                let v: Value = eval_expr(call.args[0], ctx, mut st)?
+                let v: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
                 match v {
                     .Bool(b) => return Value.Bool(!b),
                     other => fail ExecError.no_such_overload(OP_LOGICAL_NOT, [other.type_name()], false),
                 }
             }
             if fn_name == OP_NEGATE {
-                let v: Value = eval_expr(call.args[0], ctx, mut st)?
+                let v: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
                 return cel_neg(v)?
             }
             if fn_name == OP_NOT_STRICTLY_FALSE {
-                match eval_try(call.args[0], ctx, mut st) {
+                match eval_try(call.args[0], ctx, regex_cache, mut st) {
                     .Ok(.Bool(b)) => return Value.Bool(b),
                     .Err(e) if e.is_fatal() => fail e,
                     _ => return Value.Bool(true),
                 }
+            }
+            if fn_name == "size" && !st.has_extensions {
+                if call.args[0].kind is .Ident(vname)
+                    && !vname.starts_with(".")
+                    && context_container_view(ctx).is_empty()
+                    && st.steps < st.limits.max_steps
+                    && st.depth < st.limits.max_depth
+                    && !st.has_scope(vname)
+                {
+                    if ctx.get_view(vname) is .Some(vv) {
+                        st.steps = st.steps + 1
+                        if size_of_value(vv) is .Some(n) {
+                            return Value.Int(n)
+                        }
+                        fail ExecError.no_such_overload("size", [vv.type_name()], false)
+                    }
+                }
+                let v: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
+                if size_of_value(v) is .Some(n) {
+                    return Value.Int(n)
+                }
+                fail ExecError.no_such_overload("size", [v.type_name()], false)
             }
         }
 
         // Standard / extension global call
         let eval_args: Vec<Value> = Vec.with_capacity(call.args.len())
         for a in call.args {
-            eval_args.push(eval_expr(a, ctx, mut st)?)
+            eval_args.push(eval_expr(a, ctx, regex_cache, mut st)?)
         }
         let clean_name: str = if fn_name.starts_with(".") { fn_name[1..fn_name.len()].clone() } else { fn_name.clone() }
-        match call_stdlib_global(clean_name, eval_args.view_of())? {
+        match call_stdlib_global_cached(clean_name, eval_args.view_of(), regex_cache)? {
             .Handled(v) => return move v,
             .NotFound => {},
         }
-        match CelExtensions.call_global(clean_name, eval_args.view_of())? {
-            .Handled(v) => return move v,
-            .NotFound => {},
+        if st.has_extensions {
+            match CelExtensions.call_global(clean_name, eval_args.view_of())? {
+                .Handled(v) => return move v,
+                .NotFound => {},
+            }
         }
         if is_stdlib_global_name(clean_name) {
             fail ExecError.no_such_overload(clean_name, collect_arg_types(eval_args.view_of()), false)
@@ -567,28 +745,77 @@ priv fn eval_call(call: CallExpr, ctx: Context, mut st: EvalState) -> Value need
     let .Some(tgt_box) = call.target else {
         fail ExecError.InternalError { message: "missing receiver target" }
     }
-    let eval_args: Vec<Value> = Vec.with_capacity(call.args.len())
-    for a in call.args {
-        eval_args.push(eval_expr(a, ctx, mut st)?)
-    }
 
-    // Check namespaced extension call (e.g. `math.clamp(x, lo, hi)`) when target spells a qualified name.
-    if tgt_box.view().qualified_segments() is .Some(segs) {
-        let qual: str = "${join_segments(segs.view_of(), segs.len())}.$fn_name"
-        match CelExtensions.call_global(qual, eval_args.view_of())? {
-            .Handled(v) => return move v,
-            .NotFound => {},
+    // Fast path for hot stdlib receiver calls when no custom extensions are active (zero `eval_args` Vec alloc).
+    if !st.has_extensions {
+        if call.args.len() == 0 && fn_name == "size" {
+            let tgt_view: view Expr = tgt_box.view()
+            if tgt_view.kind is .Ident(tname)
+                && !tname.starts_with(".")
+                && context_container_view(ctx).is_empty()
+                && st.steps < st.limits.max_steps
+                && st.depth < st.limits.max_depth
+                && !st.has_scope(tname)
+            {
+                if ctx.get_view(tname) is .Some(tv) {
+                    st.steps = st.steps + 1
+                    if size_of_value(tv) is .Some(n) {
+                        return Value.Int(n)
+                    }
+                    fail ExecError.no_such_overload("size", [tv.type_name()], true)
+                }
+            }
+            let target_val: Value = eval_expr(tgt_view, ctx, regex_cache, mut st)?
+            if size_of_value(target_val) is .Some(n) {
+                return Value.Int(n)
+            }
+            fail ExecError.no_such_overload("size", [target_val.type_name()], true)
+        }
+        if call.args.len() == 1
+            && (fn_name == "matches" || fn_name == "contains" || fn_name == "startsWith" || fn_name == "endsWith")
+        {
+            let arg0: Value = eval_expr(call.args[0], ctx, regex_cache, mut st)?
+            let target_val: Value = eval_expr(tgt_box.view(), ctx, regex_cache, mut st)?
+            match (target_val, arg0) {
+                (.String(s), .String(a)) => {
+                    if fn_name == "matches" {
+                        return Value.Bool(regex_matches_cached(s, a, regex_cache)?)
+                    }
+                    if fn_name == "contains" { return Value.Bool(s.contains(a)) }
+                    if fn_name == "startsWith" { return Value.Bool(s.starts_with(a)) }
+                    return Value.Bool(s.ends_with(a))
+                },
+                (tv, av) => fail ExecError.no_such_overload(fn_name, [tv.type_name(), av.type_name()], true),
+            }
         }
     }
 
-    let target_val: Value = eval_expr(tgt_box.view(), ctx, mut st)?
-    match call_stdlib_member(target_val, fn_name, eval_args.view_of())? {
+    let eval_args: Vec<Value> = Vec.with_capacity(call.args.len())
+    for a in call.args {
+        eval_args.push(eval_expr(a, ctx, regex_cache, mut st)?)
+    }
+
+    // Check namespaced extension call (e.g. `math.clamp(x, lo, hi)`) when extensions are enabled.
+    if st.has_extensions {
+        if tgt_box.view().qualified_segments() is .Some(segs) {
+            let qual: str = "${join_segments(segs.view_of(), segs.len())}.$fn_name"
+            match CelExtensions.call_global(qual, eval_args.view_of())? {
+                .Handled(v) => return move v,
+                .NotFound => {},
+            }
+        }
+    }
+
+    let target_val: Value = eval_expr(tgt_box.view(), ctx, regex_cache, mut st)?
+    match call_stdlib_member_cached(target_val, fn_name, eval_args.view_of(), regex_cache)? {
         .Handled(v) => return move v,
         .NotFound => {},
     }
-    match CelExtensions.call_member(target_val, fn_name, eval_args.view_of())? {
-        .Handled(v) => return move v,
-        .NotFound => {},
+    if st.has_extensions {
+        match CelExtensions.call_member(target_val, fn_name, eval_args.view_of())? {
+            .Handled(v) => return move v,
+            .NotFound => {},
+        }
     }
     if is_stdlib_member_name(fn_name) {
         fail ExecError.no_such_overload(fn_name, collect_member_arg_types(target_val, eval_args.view_of()), true)
@@ -630,25 +857,162 @@ priv fn fold_absorbs(kind: FoldKind, val: Value) -> bool {
     }
 }
 
-/// Evaluates a CEL comprehension with CEL-spec deferred error absorption for `all`/`exists`,
-/// scoped iteration variables, and strict iteration budget enforcement.
-priv fn eval_comprehension(comp: ComprehensionExpr, ctx: Context, mut st: EvalState) -> Value needs { CelExtensions } fails { ExecError } {
-    let accu_val: Value = eval_expr(comp.accu_init, ctx, mut st)?
-    let range_val: Value = eval_expr(comp.iter_range, ctx, mut st)?
-
-    let items: Vec<Value> = match move range_val {
-        .List(xs) => move xs,
-        .Map(m) => {
-            let ks: [MapKey] = m.keys_view()
-            let out: Vec<Value> = Vec.with_capacity(ks.len)
-            for k in ks {
-                out.push(k.to_value())
+priv fn expr_mentions_ident(expr: Expr, target: str) -> bool {
+    match expr.kind {
+        .Literal(_) => false,
+        .Ident(name) => name == target,
+        .Select(sel) => expr_mentions_ident(sel.operand.view(), target),
+        .Call(call) => {
+            if call.target is .Some(tgt) {
+                if expr_mentions_ident(tgt.view(), target) { return true }
             }
-            move out
+            for a in call.args {
+                if expr_mentions_ident(a, target) { return true }
+            }
+            false
         },
-        other => fail ExecError.UnexpectedType { got: other.type_name(), want: "list|map" },
+        .List(elems) => {
+            for e in elems {
+                if expr_mentions_ident(e, target) { return true }
+            }
+            false
+        },
+        .Map(entries) => {
+            for entry in entries {
+                if expr_mentions_ident(entry.key, target) || expr_mentions_ident(entry.value, target) {
+                    return true
+                }
+            }
+            false
+        },
+        .Struct(st_expr) => {
+            for f in st_expr.fields {
+                if expr_mentions_ident(f.value, target) { return true }
+            }
+            false
+        },
+        .Comprehension(comp_box) => {
+            let c: view ComprehensionExpr = comp_box.view()
+            expr_mentions_ident(c.iter_range, target)
+                || expr_mentions_ident(c.accu_init, target)
+                || expr_mentions_ident(c.loop_cond, target)
+                || expr_mentions_ident(c.loop_step, target)
+                || expr_mentions_ident(c.result, target)
+        },
+    }
+}
+
+priv fn is_accu_append_single(expr: Expr, accu_var: str) -> bool {
+    if expr.kind is .Call(add_call) {
+        if add_call.target is .None && add_call.func_name == OP_ADD && add_call.args.len() == 2 {
+            if add_call.args[0].kind is .Ident(lhs_name) && lhs_name == accu_var {
+                if add_call.args[1].kind is .List(rhs_elems) && rhs_elems.len() == 1 {
+                    return !expr_mentions_ident(rhs_elems[0], accu_var)
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks if `comp` is a standard `filter`/`map` list-building comprehension:
+/// `accu_init == []`, `loop_cond == true`, `result == accu_var`, and `loop_step` is either
+/// `@result + [elem]` (returns `1`) or `pred ? (@result + [elem]) : @result` (returns `2`).
+priv fn detect_list_builder_kind(comp: ComprehensionExpr) -> u8 {
+    let init_empty: bool = if comp.accu_init.kind is .List(es) { es.is_empty() } else { false }
+    let cond_true: bool = if comp.loop_cond.kind is .Literal(.Bool(b)) { b } else { false }
+    let res_is_accu: bool = if comp.result.kind is .Ident(rn) { rn == comp.accu_var } else { false }
+    if !init_empty || !cond_true || !res_is_accu {
+        return 0u8
+    }
+    if is_accu_append_single(comp.loop_step, comp.accu_var) {
+        return 1u8
+    }
+    if comp.loop_step.kind is .Call(cond_call) {
+        if cond_call.target is .None && cond_call.func_name == OP_CONDITIONAL && cond_call.args.len() == 3 {
+            if !expr_mentions_ident(cond_call.args[0], comp.accu_var)
+                && is_accu_append_single(cond_call.args[1], comp.accu_var)
+            {
+                if cond_call.args[2].kind is .Ident(else_name) && else_name == comp.accu_var {
+                    return 2u8
+                }
+            }
+        }
+    }
+    0u8
+}
+
+priv fn eval_list_builder_slice(
+    comp: ComprehensionExpr,
+    builder_kind: u8,
+    items: [Value],
+    ctx: Context,
+    regex_cache: [RegexCacheEntry],
+    mut st: EvalState,
+) -> Value needs { CelExtensions } fails { ExecError } {
+    let acc: Vec<Value> = Vec.with_capacity(if builder_kind == 1u8 { items.len } else { items.len / 2 })
+    let base_scope_len: u64 = st.scopes.len()
+    let iter_slot: u64 = base_scope_len
+    st.scopes.push(ScopeBinding { name: comp.iter_var.clone(), value: Value.Null })
+
+    let loop_res: Result<(), ExecError> = try {
+        for idx in 0..items.len {
+            st.iterations = st.iterations + 1
+            if st.iterations > st.limits.max_iterations {
+                fail ExecError.IterationBudgetExceeded { limit: st.limits.max_iterations }
+            }
+            st.steps = st.steps + 1
+            if st.steps > st.limits.max_steps {
+                fail ExecError.StepBudgetExceeded { limit: st.limits.max_steps }
+            }
+            st.scopes[iter_slot].value = items[idx].clone()
+            if builder_kind == 1u8 {
+                if comp.loop_step.kind is .Call(add_call) {
+                    if add_call.args[1].kind is .List(rhs_elems) {
+                        acc.push(eval_expr(rhs_elems[0], ctx, regex_cache, mut st)?)
+                    }
+                }
+            } else {
+                if comp.loop_step.kind is .Call(cond_call) {
+                    let pred_val: Value = eval_expr(cond_call.args[0], ctx, regex_cache, mut st)?
+                    match pred_val {
+                        .Bool(true) => {
+                            if cond_call.args[1].kind is .Call(add_call) {
+                                if add_call.args[1].kind is .List(rhs_elems) {
+                                    if rhs_elems[0].kind is .Ident(en) && en == comp.iter_var {
+                                        acc.push(st.scopes[iter_slot].value.clone())
+                                    } else {
+                                        acc.push(eval_expr(rhs_elems[0], ctx, regex_cache, mut st)?)
+                                    }
+                                }
+                            }
+                        },
+                        .Bool(false) => {},
+                        other => fail ExecError.no_such_overload(OP_CONDITIONAL, [other.type_name()], false),
+                    }
+                }
+            }
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e),
     }
 
+    st.scopes.truncate(base_scope_len)
+    if loop_res is .Err(e) {
+        fail e
+    }
+    Value.List(move acc)
+}
+
+priv fn eval_comprehension_slice(
+    comp: ComprehensionExpr,
+    move accu_val: Value,
+    items: [Value],
+    ctx: Context,
+    regex_cache: [RegexCacheEntry],
+    mut st: EvalState,
+) -> Value needs { CelExtensions } fails { ExecError } {
     let fold_kind: FoldKind = detect_logical_fold(comp)
     let pending_err: Option<ExecError> = .None
 
@@ -660,13 +1024,13 @@ priv fn eval_comprehension(comp: ComprehensionExpr, ctx: Context, mut st: EvalSt
     st.scopes.push(ScopeBinding { name: comp.iter_var.clone(), value: Value.Null })
 
     let loop_res: Result<(), ExecError> = try {
-        for item in move items {
+        for idx in 0..items.len {
             st.iterations = st.iterations + 1
             if st.iterations > st.limits.max_iterations {
                 fail ExecError.IterationBudgetExceeded { limit: st.limits.max_iterations }
             }
-            st.scopes[iter_slot].value = move item
-            let cond_val: Value = eval_expr(comp.loop_cond, ctx, mut st)?
+            st.scopes[iter_slot].value = items[idx].clone()
+            let cond_val: Value = eval_expr(comp.loop_cond, ctx, regex_cache, mut st)?
             let keep_going: bool = match cond_val {
                 .Bool(b) => b,
                 other => fail ExecError.UnexpectedType { got: other.type_name(), want: "bool" },
@@ -674,7 +1038,7 @@ priv fn eval_comprehension(comp: ComprehensionExpr, ctx: Context, mut st: EvalSt
             if !keep_going {
                 break
             }
-            match eval_try(comp.loop_step, ctx, mut st) {
+            match eval_try(comp.loop_step, ctx, regex_cache, mut st) {
                 .Ok(next_accu) => {
                     if fold_kind != FoldKind.None && pending_err.is_some() {
                         if fold_absorbs(fold_kind, next_accu) {
@@ -712,10 +1076,70 @@ priv fn eval_comprehension(comp: ComprehensionExpr, ctx: Context, mut st: EvalSt
         fail e
     }
 
-    let final_res: Result<Value, ExecError> = eval_try(comp.result, ctx, mut st)
+    let final_res: Result<Value, ExecError> = eval_try(comp.result, ctx, regex_cache, mut st)
     st.scopes.truncate(base_scope_len)
     match move final_res {
         .Ok(v) => move v,
         .Err(e) => fail e,
     }
+}
+
+/// Evaluates a CEL comprehension with CEL-spec deferred error absorption for `all`/`exists`,
+/// scoped iteration variables, O(N) list-builder fast path for `filter`/`map`, and strict budgets.
+priv fn eval_comprehension(
+    comp: ComprehensionExpr,
+    ctx: Context,
+    regex_cache: [RegexCacheEntry],
+    mut st: EvalState,
+) -> Value needs { CelExtensions } fails { ExecError } {
+    let builder_kind: u8 = detect_list_builder_kind(comp)
+
+    // Zero-copy range borrow when `iter_range` is an unshadowed `ctx` list identifier.
+    if comp.iter_range.kind is .Ident(rname)
+        && !rname.starts_with(".")
+        && context_container_view(ctx).is_empty()
+        && st.steps + 2 <= st.limits.max_steps
+        && st.depth < st.limits.max_depth
+        && !st.has_scope(rname)
+    {
+        if ctx.get_view(rname) is .Some(.List(xs)) {
+            if builder_kind != 0u8 {
+                st.steps = st.steps + 2
+                return eval_list_builder_slice(comp, builder_kind, xs.view_of(), ctx, regex_cache, mut st)?
+            }
+            let accu_val: Value = eval_expr(comp.accu_init, ctx, regex_cache, mut st)?
+            st.steps = st.steps + 1
+            return eval_comprehension_slice(comp, move accu_val, xs.view_of(), ctx, regex_cache, mut st)?
+        }
+    }
+
+    let accu_val: Value = if builder_kind != 0u8 {
+        st.steps = st.steps + 1
+        if st.steps > st.limits.max_steps {
+            fail ExecError.StepBudgetExceeded { limit: st.limits.max_steps }
+        }
+        Value.Null
+    } else {
+        eval_expr(comp.accu_init, ctx, regex_cache, mut st)?
+    }
+    let range_val: Value = eval_expr(comp.iter_range, ctx, regex_cache, mut st)?
+
+    let items: Vec<Value> = match move range_val {
+        .List(xs) => move xs,
+        .Map(m) => {
+            let ks: [MapKey] = m.keys_view()
+            let out: Vec<Value> = Vec.with_capacity(ks.len)
+            for k in ks {
+                out.push(k.to_value())
+            }
+            move out
+        },
+        other => fail ExecError.UnexpectedType { got: other.type_name(), want: "list|map" },
+    }
+
+    if builder_kind != 0u8 {
+        return eval_list_builder_slice(comp, builder_kind, items.view_of(), ctx, regex_cache, mut st)?
+    }
+
+    eval_comprehension_slice(comp, move accu_val, items.view_of(), ctx, regex_cache, mut st)?
 }

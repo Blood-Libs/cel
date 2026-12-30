@@ -99,34 +99,40 @@ pub struct ComprehensionExpr {
     pub result: Expr,
 }
 
+priv fn collect_qualified_rev(expr: Expr, mut rev: Vec<str>) -> bool {
+    match expr.kind {
+        .Ident(name) => {
+            rev.push(name.clone())
+            true
+        },
+        .Select(sel) => {
+            if sel.test_only {
+                return false
+            }
+            rev.push(sel.field.clone())
+            collect_qualified_rev(sel.operand.view(), mut rev)
+        },
+        _ => false,
+    }
+}
+
 /// Returns the qualified name segments if `expr` is a plain identifier or chain of
 /// non-test field selects (`a.b.c` -> `["a", "b", "c"]`), else `.None`.
 pub fn Expr.qualified_segments(expr: Expr) -> Option<Vec<str>> {
-    let rev: Vec<str> = []
-    let cur: Expr = expr.clone()
-    loop {
-        match cur.kind {
-            .Ident(name) => {
-                rev.push(name.clone())
-                break
-            },
-            .Select(sel) => {
-                if sel.test_only {
-                    return .None
-                }
-                rev.push(sel.field.clone())
-                cur = sel.operand.get()
-            },
-            _ => return .None,
-        }
+    let rev: Vec<str> = Vec.with_capacity(4)
+    if !collect_qualified_rev(expr, mut rev) {
+        return .None
     }
-    let out: Vec<str> = Vec.with_capacity(rev.len())
-    let i: u64 = rev.len()
-    while i > 0 {
-        i = i - 1
-        out.push(rev[i].clone())
+    let lo: u64 = 0
+    let hi: u64 = rev.len()
+    while lo + 1 < hi {
+        hi = hi - 1
+        let tmp: str = std.mem.take(mut rev[lo])
+        rev[lo] = std.mem.take(mut rev[hi])
+        rev[hi] = move tmp
+        lo = lo + 1
     }
-    .Some(move out)
+    .Some(move rev)
 }
 
 /// Free variables and functions referenced by a compiled `Program`.

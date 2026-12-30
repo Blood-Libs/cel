@@ -24,24 +24,33 @@ impl std.SipHash for MapKey {
     fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
         match x {
             .Int(i) => {
-                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(9)
-                buf.push_byte(1u8)
-                buf.push_u64_le(i.to_u64())
-                key.hash13(buf.view_of())
+                let buf: [u8; 9] = [0u8; 9]
+                buf[0] = 1u8
+                std.bytes.store_u64_le_slice(mut buf, 1u64, i.to_u64())
+                key.hash13(buf)
             },
             .UInt(u) => {
-                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(9)
-                buf.push_byte(2u8)
-                buf.push_u64_le(u)
-                key.hash13(buf.view_of())
+                let buf: [u8; 9] = [0u8; 9]
+                buf[0] = 2u8
+                std.bytes.store_u64_le_slice(mut buf, 1u64, u)
+                key.hash13(buf)
             },
             .Bool(b) => key.hash13_le(if b { 0x0103u64 } else { 0x0003u64 }, 2u64),
             .String(s) => {
                 let sb: [u8] = s
-                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sb.len + 1)
-                buf.push_byte(4u8)
-                buf.push_bytes(sb)
-                key.hash13(buf.view_of())
+                if sb.len <= 63u64 {
+                    let buf: [u8; 64] = [0u8; 64]
+                    buf[0] = 4u8
+                    for i in 0u64..sb.len {
+                        buf[i + 1u64] = sb[i]
+                    }
+                    key.hash13(buf[0..(sb.len + 1u64)])
+                } else {
+                    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sb.len + 1u64)
+                    buf.push_byte(4u8)
+                    buf.push_bytes(sb)
+                    key.hash13(buf.view_of())
+                }
             },
         }
     }
@@ -270,16 +279,19 @@ pub fn Value.is_lookup_key(v: Value) -> bool {
 
 // --- IEEE 754 helpers ---
 
+@inline
 pub fn f64_is_nan(x: f64) -> bool {
     let mag: u64 = x.to_bits() & (std.f64.SIGN - 1u64)
     mag > std.f64.INF
 }
 
+@inline
 pub fn f64_is_infinite(x: f64) -> bool {
     let mag: u64 = x.to_bits() & (std.f64.SIGN - 1u64)
     mag == std.f64.INF
 }
 
+@inline
 pub fn f64_is_finite(x: f64) -> bool {
     let mag: u64 = x.to_bits() & (std.f64.SIGN - 1u64)
     mag < std.f64.INF

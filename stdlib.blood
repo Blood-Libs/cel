@@ -29,6 +29,12 @@ pub fn is_stdlib_member_name(name: str) -> bool {
         || name == "getMilliseconds"
 }
 
+/// Pre-compiled constant regex matcher entry stored on `Program`.
+priv struct RegexCacheEntry {
+    priv pattern: str,
+    priv matcher: regex.Matcher,
+}
+
 priv fn regex_matches(haystack: str, pattern: str) -> bool fails { ExecError } {
     let m: regex.Matcher = try {
         regex.Matcher.compile(pattern, regex.CompileOptions { budget: regex.BudgetMode.Runtime })?
@@ -38,9 +44,21 @@ priv fn regex_matches(haystack: str, pattern: str) -> bool fails { ExecError } {
     regex.is_match(m, haystack)
 }
 
+priv fn regex_matches_cached(haystack: str, pattern: str, cache: [RegexCacheEntry]) -> bool fails { ExecError } {
+    for entry in cache {
+        if entry.pattern == pattern {
+            return regex.is_match(entry.matcher, haystack)
+        }
+    }
+    regex_matches(haystack, pattern)?
+}
+
 priv fn size_of_value(v: Value) -> Option<i64> {
     match v {
         .String(s) => {
+            if std.text.is_ascii(s) {
+                return .Some(s.len().to_i64())
+            }
             let count: i64 = 0
             for _ in s.chars() {
                 count = count + 1
@@ -235,6 +253,14 @@ priv fn convert_duration(v: Value) -> Option<Result<Value, ExecError>> {
 /// Attempt to dispatch a global call to the CEL standard library.
 /// Returns `ExtOutcome.NotFound` if no built-in overload matched (allowing `CelExtensions` to try).
 pub fn call_stdlib_global(name: str, args: [Value]) -> ExtOutcome fails { ExecError } {
+    call_stdlib_global_cached(name, args, [])?
+}
+
+priv fn call_stdlib_global_cached(
+    name: str,
+    args: [Value],
+    regex_cache: [RegexCacheEntry],
+) -> ExtOutcome fails { ExecError } {
     if name == "size" && args.len == 1 {
         if size_of_value(args[0]) is .Some(n) {
             return ExtOutcome.Handled(Value.Int(n))
@@ -243,7 +269,7 @@ pub fn call_stdlib_global(name: str, args: [Value]) -> ExtOutcome fails { ExecEr
     }
     if name == "matches" && args.len == 2 {
         match (args[0], args[1]) {
-            (.String(hay), .String(pat)) => return ExtOutcome.Handled(Value.Bool(regex_matches(hay, pat)?)),
+            (.String(hay), .String(pat)) => return ExtOutcome.Handled(Value.Bool(regex_matches_cached(hay, pat, regex_cache)?)),
             _ => return ExtOutcome.NotFound,
         }
     }
@@ -343,6 +369,15 @@ priv fn extract_optional_tz(args: [Value]) -> Option<Option<str>> {
 /// Attempt to dispatch a member call `target.name(args...)` to the CEL standard library.
 /// Returns `ExtOutcome.NotFound` if no built-in overload matched (allowing `CelExtensions` to try).
 pub fn call_stdlib_member(target: Value, name: str, args: [Value]) -> ExtOutcome fails { ExecError } {
+    call_stdlib_member_cached(target, name, args, [])?
+}
+
+priv fn call_stdlib_member_cached(
+    target: Value,
+    name: str,
+    args: [Value],
+    regex_cache: [RegexCacheEntry],
+) -> ExtOutcome fails { ExecError } {
     if name == "size" && args.len == 0 {
         if size_of_value(target) is .Some(n) {
             return ExtOutcome.Handled(Value.Int(n))
@@ -357,7 +392,7 @@ pub fn call_stdlib_member(target: Value, name: str, args: [Value]) -> ExtOutcome
                     if name == "contains" { return ExtOutcome.Handled(Value.Bool(s.contains(arg))) }
                     if name == "startsWith" { return ExtOutcome.Handled(Value.Bool(s.starts_with(arg))) }
                     if name == "endsWith" { return ExtOutcome.Handled(Value.Bool(s.ends_with(arg))) }
-                    if name == "matches" { return ExtOutcome.Handled(Value.Bool(regex_matches(s, arg)?)) }
+                    if name == "matches" { return ExtOutcome.Handled(Value.Bool(regex_matches_cached(s, arg, regex_cache)?)) }
                 }
             }
             ExtOutcome.NotFound

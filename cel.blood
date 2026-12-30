@@ -7,6 +7,73 @@ namespace cel
 pub struct Program {
     priv source: str,
     priv expr: Expr,
+    priv regex_cache: Vec<RegexCacheEntry>,
+}
+
+priv fn precompile_regex_pattern(pat: str, mut cache: Vec<RegexCacheEntry>) {
+    for entry in cache {
+        if entry.pattern == pat {
+            return
+        }
+    }
+    let compiled: Option<regex.Matcher> = try {
+        .Some(regex.Matcher.compile(pat, regex.CompileOptions { budget: regex.BudgetMode.Runtime })?)
+    } catch {
+        regex.Refused { .. } => .None,
+    }
+    if compiled is .Some(matcher) {
+        cache.push(RegexCacheEntry { pattern: pat.clone(), matcher: move matcher })
+    }
+}
+
+priv fn collect_literal_regexes(expr: Expr, mut cache: Vec<RegexCacheEntry>) {
+    match expr.kind {
+        .Literal(_) | .Ident(_) => {},
+        .Select(sel) => collect_literal_regexes(sel.operand.view(), mut cache),
+        .Call(call) => {
+            if call.func_name == "matches" {
+                if call.target is .Some(_) && call.args.len() == 1 {
+                    if call.args[0].kind is .Literal(.String(pat)) {
+                        precompile_regex_pattern(pat, mut cache)
+                    }
+                } else if call.target is .None && call.args.len() == 2 {
+                    if call.args[1].kind is .Literal(.String(pat)) {
+                        precompile_regex_pattern(pat, mut cache)
+                    }
+                }
+            }
+            if call.target is .Some(tgt) {
+                collect_literal_regexes(tgt.view(), mut cache)
+            }
+            for a in call.args {
+                collect_literal_regexes(a, mut cache)
+            }
+        },
+        .List(elems) => {
+            for e in elems {
+                collect_literal_regexes(e, mut cache)
+            }
+        },
+        .Map(entries) => {
+            for entry in entries {
+                collect_literal_regexes(entry.key, mut cache)
+                collect_literal_regexes(entry.value, mut cache)
+            }
+        },
+        .Struct(st) => {
+            for f in st.fields {
+                collect_literal_regexes(f.value, mut cache)
+            }
+        },
+        .Comprehension(comp_box) => {
+            let comp: view ComprehensionExpr = comp_box.view()
+            collect_literal_regexes(comp.iter_range, mut cache)
+            collect_literal_regexes(comp.accu_init, mut cache)
+            collect_literal_regexes(comp.loop_cond, mut cache)
+            collect_literal_regexes(comp.loop_step, mut cache)
+            collect_literal_regexes(comp.result, mut cache)
+        },
+    }
 }
 
 /// Compile a CEL expression with default `ParserOptions`.
@@ -17,9 +84,12 @@ pub fn compile(source: str) -> Program fails { ParseErrors } {
 /// Compile a CEL expression with custom `ParserOptions`.
 pub fn compile_with(source: str, opts: ParserOptions) -> Program fails { ParseErrors } {
     let expr: Expr = parse_with(source, opts)?
+    let regex_cache: Vec<RegexCacheEntry> = []
+    collect_literal_regexes(expr, mut regex_cache)
     Program {
         source: source.clone(),
         expr: move expr,
+        regex_cache: move regex_cache,
     }
 }
 
@@ -41,13 +111,13 @@ pub fn Program.references(p: Program) -> ProgramReferences {
 /// Execute this compiled program against `ctx` using the CEL standard library only.
 pub fn Program.execute(p: Program, ctx: Context) -> Value fails { ExecError } {
     provide { CelExtensions.None } {
-        eval_ast(p.expr, ctx)?
+        eval_ast_with_cache(p.expr, ctx, p.regex_cache.view_of(), false)?
     }
 }
 
 /// Execute this compiled program against `ctx` with the caller-provided `CelExtensions` layer.
 pub fn Program.execute_with_extensions(p: Program, ctx: Context) -> Value needs { CelExtensions } fails { ExecError } {
-    eval_ast(p.expr, ctx)?
+    eval_ast_with_cache(p.expr, ctx, p.regex_cache.view_of(), true)?
 }
 
 /// Convenience one-shot compile + execute with standard library only.

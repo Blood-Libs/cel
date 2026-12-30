@@ -1,0 +1,143 @@
+/// Regression tests for v0.2.0 performance fast paths:
+/// zero-copy select/in/index/size, precompiled regex cache, O(N) comprehension builders,
+/// stack-buffered MapKey SipHash, dotted-var/container fallback, and CelExtensions compatibility.
+namespace cel
+
+priv layer MathTestExt: CelExtensions {
+    fn call_global(name: str, args: [Value]) -> ExtOutcome fails { ExecError } {
+        if name == "math.double" && args.len == 1 {
+            if args[0] is .Int(v) {
+                return ExtOutcome.Handled(Value.Int(v * 2))
+            }
+        }
+        ExtOutcome.NotFound
+    }
+
+    fn call_member(_target: Value, _name: str, _args: [Value]) -> ExtOutcome fails { ExecError } {
+        ExtOutcome.NotFound
+    }
+}
+
+test "cel_zero_copy_select_nested_dotted_and_container" {
+    // 2-level and 3-level select + has() on maps and structs
+    let inner = CelMap.new()
+    inner.insert_str("code", Value.Int(42))
+    let mid = CelMap.new()
+    mid.insert_str("inner", Value.Map(move inner))
+    mid.insert_str("label", Value.String("ok"))
+    let ctx = Context.new()
+    ctx.set_map("root", move mid)
+
+    let p1 = compile("root.inner.code == 42 && has(root.inner.code) && !has(root.inner.missing)")?
+    assert p1.execute(ctx)? == Value.Bool(true)
+
+    // Dotted context variable must disable the simple fast path and win longest-prefix lookup
+    let ctx_dot = Context.new()
+    let m_a = CelMap.new()
+    m_a.insert_str("b", Value.Int(1))
+    ctx_dot.set_map("a", move m_a)
+    ctx_dot.set_int("a.b", 99)
+    let p_dot = compile("a.b")?
+    assert p_dot.execute(ctx_dot)? == Value.Int(99)
+
+    // Container namespace resolution must still take precedence
+    let ctx_ns = Context.new()
+    ctx_ns.set_container("pkg.sub")
+    ctx_ns.set_int("pkg.x", 7)
+    let p_ns = compile("x")?
+    assert p_ns.execute(ctx_ns)? == Value.Int(7)
+
+    // Qualified built-in type resolution must still work
+    let p_ty = compile("type(timestamp('2025-01-01T00:00:00Z')) == google.protobuf.Timestamp")?
+    assert p_ty.execute(Context.new())? == Value.Bool(true)
+}
+
+test "cel_precompiled_regex_cache_and_invalid_pattern_semantics" {
+    let p = compile("req.path.matches('^/api/v[0-9]+/items/[0-9]+$') && matches(req.path, '/items/')")?
+    for i in 0..5 {
+        let req = CelMap.new()
+        let path = if i % 2 == 0 { "/api/v2/items/123" } else { "/health" }
+        req.insert_str("path", Value.String(path))
+        let ctx = Context.new()
+        ctx.set_map("req", move req)
+        assert p.execute(ctx)? == Value.Bool(i % 2 == 0)
+    }
+
+    // Invalid literal regex must compile cleanly and only fail if actually evaluated
+    let p_bad = compile("flag ? s.matches('[unclosed') : true")?
+    let ctx_skip = Context.new()
+    ctx_skip.set_bool("flag", false)
+    ctx_skip.set_string("s", "abc")
+    assert p_bad.execute(ctx_skip)? == Value.Bool(true)
+
+    let ctx_hit = Context.new()
+    ctx_hit.set_bool("flag", true)
+    ctx_hit.set_string("s", "abc")
+    let res_bad: Result<Value, ExecError> = try {
+        .Ok(p_bad.execute(ctx_hit)?)
+    } catch {
+        e => .Err(e),
+    }
+    assert res_bad is .Err(.FunctionError { .. })
+}
+
+test "cel_comprehension_list_builder_range_borrow_and_budgets" {
+    let ctx = Context.new()
+    let scores: Vec<Value> = []
+    for i in 0..40 {
+        scores.push(Value.Int(i.to_i64()))
+    }
+    ctx.set_list("scores", move scores)
+
+    let p_filter = compile("size(scores.filter(x, x >= 30))")?
+    assert p_filter.execute(ctx)? == Value.Int(10)
+
+    let p_map = compile("scores.map(x, x * 2)[39]")?
+    assert p_map.execute(ctx)? == Value.Int(78)
+
+    let p_map_pred = compile("size(scores.map(x, x % 2 == 0, x + 1))")?
+    assert p_map_pred.execute(ctx)? == Value.Int(20)
+
+    // Shadowed loop variable inside nested comprehension must work properly
+    let p_nested = compile("scores.filter(x, x < 4).map(x, x * 10)[3]")?
+    assert p_nested.execute(ctx)? == Value.Int(30)
+
+    // Iteration budget must still be enforced on the fast path
+    let ctx_lim = Context.new()
+    let xs: Vec<Value> = [Value.Int(1), Value.Int(2), Value.Int(3), Value.Int(4), Value.Int(5)]
+    ctx_lim.set_list("xs", move xs)
+    ctx_lim.set_limits(EvalLimits { max_steps: 100000, max_iterations: 3, max_depth: 64 })
+    let p_lim = compile("xs.filter(x, x > 0)")?
+    let res_lim: Result<Value, ExecError> = try {
+        .Ok(p_lim.execute(ctx_lim)?)
+    } catch {
+        e => .Err(e),
+    }
+    assert res_lim is .Err(.IterationBudgetExceeded { limit: 3 })
+}
+
+test "cel_zero_copy_in_index_size_mapkey_hash_and_extensions" {
+    let ctx = Context.new()
+    ctx.set_list("tags", [Value.String("vip"), Value.String("edge"), Value.String("café")])
+    let m = CelMap.new()
+    m.insert(MapKey.Int(1), Value.String("one"))
+    m.insert(MapKey.UInt(2u64), Value.String("two"))
+    m.insert(MapKey.Bool(true), Value.String("yes"))
+    let long_key = "k_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_extra"
+    m.insert(MapKey.String(long_key.clone()), Value.Int(777))
+    ctx.set_map("m", move m)
+    ctx.set_string("ascii_s", "hello-world")
+    ctx.set_string("utf8_s", "olá🚀")
+
+    let p = compile("'vip' in tags && !('nope' in tags) && tags[1] == 'edge' && size(tags) == 3 && tags.size() == 3 && size(ascii_s) == 11 && size(utf8_s) == 4 && m[1] == 'one' && m[2u] == 'two' && m[true] == 'yes'")?
+    assert p.execute(ctx)? == Value.Bool(true)
+
+    let p_long = compile("m['${long_key}'] == 777")?
+    assert p_long.execute(ctx)? == Value.Bool(true)
+
+    // Namespaced CelExtensions call must work via execute_with_extensions
+    let p_ext = compile("math.double(21)")?
+    provide { MathTestExt } {
+        assert p_ext.execute_with_extensions(ctx)? == Value.Int(42)
+    }
+}

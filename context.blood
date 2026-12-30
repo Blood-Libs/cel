@@ -47,6 +47,7 @@ pub struct Context {
     priv container: str,
     priv error_on_duplicate_map_keys: bool,
     priv limits: EvalLimits,
+    priv has_dotted_vars: bool,
 }
 
 pub fn Context.new() -> Context {
@@ -55,6 +56,7 @@ pub fn Context.new() -> Context {
         container: "",
         error_on_duplicate_map_keys: true,
         limits: EvalLimits.default(),
+        has_dotted_vars: false,
     }
 }
 
@@ -65,59 +67,67 @@ pub fn Context.with_seed(key: std.crypto.SipKey) -> Context {
         container: "",
         error_on_duplicate_map_keys: true,
         limits: EvalLimits.default(),
+        has_dotted_vars: false,
     }
 }
 
-pub fn Context.set(mut ctx: Context, name: str, move val: Value) {
+priv fn context_insert(mut ctx: Context, name: str, move val: Value) {
+    if !ctx.has_dotted_vars && name.contains(".") {
+        ctx.has_dotted_vars = true
+    }
     ctx.vars.insert(name.clone(), move val)
 }
 
+pub fn Context.set(mut ctx: Context, name: str, move val: Value) {
+    context_insert(mut ctx, name, move val)
+}
+
 pub fn Context.set_null(mut ctx: Context, name: str) {
-    ctx.vars.insert(name.clone(), Value.Null)
+    context_insert(mut ctx, name, Value.Null)
 }
 
 pub fn Context.set_bool(mut ctx: Context, name: str, val: bool) {
-    ctx.vars.insert(name.clone(), Value.Bool(val))
+    context_insert(mut ctx, name, Value.Bool(val))
 }
 
 pub fn Context.set_int(mut ctx: Context, name: str, val: i64) {
-    ctx.vars.insert(name.clone(), Value.Int(val))
+    context_insert(mut ctx, name, Value.Int(val))
 }
 
 pub fn Context.set_uint(mut ctx: Context, name: str, val: u64) {
-    ctx.vars.insert(name.clone(), Value.UInt(val))
+    context_insert(mut ctx, name, Value.UInt(val))
 }
 
 pub fn Context.set_float(mut ctx: Context, name: str, val: f64) {
-    ctx.vars.insert(name.clone(), Value.Float(val))
+    context_insert(mut ctx, name, Value.Float(val))
 }
 
 pub fn Context.set_string(mut ctx: Context, name: str, val: str) {
-    ctx.vars.insert(name.clone(), Value.String(val.clone()))
+    context_insert(mut ctx, name, Value.String(val.clone()))
 }
 
 pub fn Context.set_bytes(mut ctx: Context, name: str, move val: Vec<u8>) {
-    ctx.vars.insert(name.clone(), Value.Bytes(move val))
+    context_insert(mut ctx, name, Value.Bytes(move val))
 }
 
 pub fn Context.set_list(mut ctx: Context, name: str, move val: Vec<Value>) {
-    ctx.vars.insert(name.clone(), Value.List(move val))
+    context_insert(mut ctx, name, Value.List(move val))
 }
 
 pub fn Context.set_map(mut ctx: Context, name: str, move val: CelMap) {
-    ctx.vars.insert(name.clone(), Value.Map(move val))
+    context_insert(mut ctx, name, Value.Map(move val))
 }
 
 pub fn Context.set_struct(mut ctx: Context, name: str, move val: CelStruct) {
-    ctx.vars.insert(name.clone(), Value.Struct(move val))
+    context_insert(mut ctx, name, Value.Struct(move val))
 }
 
 pub fn Context.set_timestamp(mut ctx: Context, name: str, val: Timestamp) {
-    ctx.vars.insert(name.clone(), Value.Timestamp(val))
+    context_insert(mut ctx, name, Value.Timestamp(val))
 }
 
 pub fn Context.set_duration(mut ctx: Context, name: str, val: Duration) {
-    ctx.vars.insert(name.clone(), Value.Duration(val))
+    context_insert(mut ctx, name, Value.Duration(val))
 }
 
 pub fn Context.get_view(ctx: Context, name: str) -> Option<view Value> {
@@ -138,6 +148,14 @@ pub fn Context.set_container(mut ctx: Context, container: str) {
 
 pub fn Context.container(ctx: Context) -> str {
     ctx.container.clone()
+}
+
+priv fn context_container_view(ctx: Context) -> view str {
+    ctx.container
+}
+
+priv fn context_has_dotted(ctx: Context) -> bool {
+    ctx.has_dotted_vars
 }
 
 pub fn Context.set_limits(mut ctx: Context, limits: EvalLimits) {
