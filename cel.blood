@@ -1,0 +1,79 @@
+/// Public API for compiling and executing Google Common Expression Language (CEL) programs
+/// in pure Blood (`caps: []`, zero `unsafe`, Wasm-compatible).
+namespace cel
+
+/// A compiled CEL expression (parsed and macro-expanded) ready for repeated execution
+/// against different `Context` instances without re-parsing.
+pub struct Program {
+    priv source: str,
+    priv expr: Expr,
+}
+
+/// Compile a CEL expression with default `ParserOptions`.
+pub fn compile(source: str) -> Program fails { ParseErrors } {
+    compile_with(source, ParserOptions.default())?
+}
+
+/// Compile a CEL expression with custom `ParserOptions`.
+pub fn compile_with(source: str, opts: ParserOptions) -> Program fails { ParseErrors } {
+    let expr: Expr = parse_with(source, opts)?
+    Program {
+        source: source.clone(),
+        expr: move expr,
+    }
+}
+
+/// The original CEL source text of this compiled program.
+pub fn Program.source(p: Program) -> str {
+    p.source.clone()
+}
+
+/// The parsed and macro-expanded root AST expression.
+pub fn Program.expression(p: Program) -> Expr {
+    p.expr.clone()
+}
+
+/// Static free variables and functions referenced by this program.
+pub fn Program.references(p: Program) -> ProgramReferences {
+    collect_references(p.expr)
+}
+
+/// Execute this compiled program against `ctx` using the CEL standard library only.
+pub fn Program.execute(p: Program, ctx: Context) -> Value fails { ExecError } {
+    provide { CelExtensions.None } {
+        eval_ast(p.expr, ctx)?
+    }
+}
+
+/// Execute this compiled program against `ctx` with the caller-provided `CelExtensions` layer.
+pub fn Program.execute_with_extensions(p: Program, ctx: Context) -> Value needs { CelExtensions } fails { ExecError } {
+    eval_ast(p.expr, ctx)?
+}
+
+/// Convenience one-shot compile + execute with standard library only.
+pub fn eval(source: str, ctx: Context) -> Value fails { CelError } {
+    let prog: Program = try {
+        compile(source)?
+    } catch {
+        e => fail CelError.Parse(e),
+    }
+    try {
+        prog.execute(ctx)?
+    } catch {
+        e => fail CelError.Exec(e),
+    }
+}
+
+/// Convenience one-shot compile + execute with a caller-provided `CelExtensions` layer.
+pub fn eval_with_extensions(source: str, ctx: Context) -> Value needs { CelExtensions } fails { CelError } {
+    let prog: Program = try {
+        compile(source)?
+    } catch {
+        e => fail CelError.Parse(e),
+    }
+    try {
+        prog.execute_with_extensions(ctx)?
+    } catch {
+        e => fail CelError.Exec(e),
+    }
+}

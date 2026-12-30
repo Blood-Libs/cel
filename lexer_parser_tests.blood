@@ -1,0 +1,201 @@
+/// Tests for the CEL lexer, literal unescaping, Pratt parser precedence,
+/// macro expansion, parser limits, and static reference inspection.
+namespace cel
+
+priv fn eval_ok(src: str) -> Value fails { CelError } {
+    eval(src, Context.new())?
+}
+
+priv fn assert_true(src: str) fails { CelError } {
+    let v: Value = eval_ok(src)?
+    assert v == Value.Bool(true)
+}
+
+priv fn assert_parse_err(src: str) {
+    let res: Result<Program, ParseErrors> = try {
+        .Ok(compile(src)?)
+    } catch {
+        e => .Err(e),
+    }
+    assert res.is_err()
+}
+
+test "lexer numeric literals decimal hex uint float" {
+    assert eval_ok("0")? == Value.Int(0)
+    assert eval_ok("42")? == Value.Int(42)
+    assert eval_ok("0x2a")? == Value.Int(42)
+    assert eval_ok("0XFF")? == Value.Int(255)
+    assert eval_ok("9223372036854775807")? == Value.Int(std.i64.MAX)
+    assert eval_ok("-9223372036854775808")? == Value.Int(std.i64.MIN)
+    assert eval_ok("-0x8000000000000000")? == Value.Int(std.i64.MIN)
+
+    assert eval_ok("0u")? == Value.UInt(0u64)
+    assert eval_ok("42U")? == Value.UInt(42u64)
+    assert eval_ok("0x1au")? == Value.UInt(26u64)
+    assert eval_ok("0XFFU")? == Value.UInt(255u64)
+    assert eval_ok("18446744073709551615u")? == Value.UInt(std.u64.MAX)
+
+    assert eval_ok("0.0")? == Value.Float(0.0)
+    assert eval_ok("1.5")? == Value.Float(1.5)
+    assert eval_ok(".5")? == Value.Float(0.5)
+    assert eval_ok("1e3")? == Value.Float(1000.0)
+    assert eval_ok("1.5e-2")? == Value.Float(0.015)
+    assert eval_ok("2E+3")? == Value.Float(2000.0)
+    assert eval_ok("-3.25")? == Value.Float(-3.25)
+
+    // Numeric overflow and malformed numeric literals must fail at parse time
+    assert_parse_err("9223372036854775808")
+    assert_parse_err("-9223372036854775809")
+    assert_parse_err("18446744073709551616u")
+    assert_parse_err("0x")
+    assert_parse_err("1e")
+    assert_parse_err("1e400")
+}
+
+test "lexer strings single double triple raw escapes and unicode" {
+    assert eval_ok("'hello'")? == Value.String("hello")
+    assert eval_ok("\"world\"")? == Value.String("world")
+    assert eval_ok("''")? == Value.String("")
+    assert eval_ok("\"\"")? == Value.String("")
+
+    // Escapes
+    assert eval_ok("'a\\nb\\tc\\r\\\\\\'\\\"\\`\\?'")? == Value.String("a\nb\tc\r\\'\"`?")
+    assert eval_ok("'\\x41\\X42'")? == Value.String("AB")
+    assert eval_ok("'\\101\\102'")? == Value.String("AB")
+    assert eval_ok("'\\u03c0'")? == Value.String("π")
+    assert eval_ok("'\\U0001F600'")? == Value.String("😀")
+    // In CEL strings, \xFF and \377 are Unicode code point U+00FF (ÿ), UTF-8 [0xC3, 0xBF]
+    assert eval_ok("'\\xff'")? == Value.String("ÿ")
+    assert eval_ok("'\\377'")? == Value.String("ÿ")
+
+    // Raw strings keep backslashes verbatim
+    assert eval_ok("r'a\\nb\\t'")? == Value.String("a\\nb\\t")
+    assert eval_ok("R\"\\d+\\.\\w+\"")? == Value.String("\\d+\\.\\w+")
+
+    // Triple-quoted strings support multiline and embedded quotes
+    assert eval_ok("'''line1\nline2'''")? == Value.String("line1\nline2")
+    assert eval_ok("\"\"\"a \"b\" c\"\"\"")? == Value.String("a \"b\" c")
+    assert eval_ok("r'''raw\\n\nline2'''")? == Value.String("raw\\n\nline2")
+    // CRLF normalization in triple-quoted strings
+    assert eval_ok("'''a\r\nb\rc'''")? == Value.String("a\nb\nc")
+
+    // Invalid string literals
+    assert_parse_err("'unterminated")
+    assert_parse_err("'line1\nline2'")
+    assert_parse_err("'\\z'")
+    assert_parse_err("'\\uD800'")
+    assert_parse_err("'\\U00110000'")
+    assert_parse_err("'\\400'")
+}
+
+test "lexer bytes literals raw and escaped" {
+    assert eval_ok("b'abc'")? == Value.Bytes([97u8, 98u8, 99u8])
+    assert eval_ok("B\"\\x61\\142c\"")? == Value.Bytes([97u8, 98u8, 99u8])
+    assert eval_ok("b'\\xff\\377'")? == Value.Bytes([0xFFu8, 0xFFu8])
+    assert eval_ok("rb'A\\B'")? == Value.Bytes([65u8, 92u8, 66u8])
+    assert eval_ok("br\"A\\nB\"")? == Value.Bytes([65u8, 92u8, 110u8, 66u8])
+    assert eval_ok("RB'''x\\y'''")? == Value.Bytes([120u8, 92u8, 121u8])
+    assert eval_ok("BR\"\"\"x\\y\"\"\"")? == Value.Bytes([120u8, 92u8, 121u8])
+
+    // CEL spec conformance: bytes('\377') is UTF-8 [0xC3, 0xBF], b'\377' is [0xFF]
+    assert_true("bytes('\\377') != b'\\377'")?
+    assert_true("size(bytes('\\377')) == 2 && size(b'\\377') == 1")?
+
+    // \u and \U are forbidden in bytes literals
+    assert_parse_err("b'\\u0041'")
+    assert_parse_err("b'\\U00000041'")
+    assert_parse_err("b'unterminated")
+}
+
+test "lexer comments whitespace and syntax errors" {
+    let src: str = "// leading comment\n1 + // inline comment\n2 // trailing comment"
+    assert eval_ok(src)? == Value.Int(3)
+    assert eval_ok("   \t\n 10 + 20 \r\n ")? == Value.Int(30)
+
+    // Forbidden operators / reserved words / trailing tokens
+    assert_parse_err("")
+    assert_parse_err("1 & 2")
+    assert_parse_err("1 | 2")
+    assert_parse_err("1 = 2")
+    assert_parse_err("1 2")
+    assert_parse_err("for")
+    assert_parse_err("while")
+    assert_parse_err("return")
+    assert_parse_err("let")
+    assert_parse_err("(1 + 2")
+    assert_parse_err("size(1,)")
+    assert_parse_err("has(x)")
+    assert_parse_err("[1, 2].all(1, true)")
+    assert_parse_err("a.`foo-bar`")
+}
+
+test "parser backtick escaped identifiers opt in" {
+    let opts: ParserOptions = ParserOptions { enable_ident_escape_syntax: true }
+    let prog: Program = compile_with("m.`foo-bar` + m.`a.b`", opts)?
+    let m: CelMap = CelMap.new()
+    m.insert_str("foo-bar", Value.Int(10))
+    m.insert_str("a.b", Value.Int(32))
+    let ctx: Context = Context.new()
+    ctx.set_map("m", move m)
+    assert prog.execute(ctx)? == Value.Int(42)
+}
+
+test "parser operator precedence associativity and trailing commas" {
+    assert_true("1 + 2 * 3 == 7")?
+    assert_true("(1 + 2) * 3 == 9")?
+    assert_true("10 - 3 - 2 == 5")?
+    assert_true("24 / 6 / 2 == 2")?
+    assert_true("2 + 3 == 5 && 4 * 2 > 7")?
+    assert_true("true || false && false")?
+    assert_true("((true || false) && false) == false")?
+    assert_true("(false ? 1 : false ? 2 : 3) == 3")?
+    assert_true("(true ? 1 : 2 + 3) == 1")?
+    assert_true("(false ? 1 : 2 + 3) == 5")?
+    // Ternary has lower precedence than == (so `true ? 1 : 2 + 3 == 1` yields 1)
+    assert eval_ok("true ? 1 : 2 + 3 == 1")? == Value.Int(1)
+    assert_true("false ? 1 : 2 + 3 == 5")?
+    assert_true("1 in [1, 2, 3,]")?
+    assert_true("{'a': 1, 'b': 2,}['b'] == 2")?
+
+    // Long repeated unary chains (from cel-spec conformance parse.rs)
+    assert_true("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!true")?
+    assert_true("--------------------------------19 == 19")?
+    assert_true("!!!true == false")?
+    assert_true("---5 == -5")?
+}
+
+test "parser recursion and node limits" {
+    let opts: ParserOptions = ParserOptions { max_recursion_depth: 4 }
+    let res: Result<Program, ParseErrors> = try {
+        .Ok(compile_with("((((((1))))))", opts)?)
+    } catch {
+        e => .Err(e),
+    }
+    assert res.is_err()
+
+    let opts2: ParserOptions = ParserOptions { max_expression_nodes: 5 }
+    let res2: Result<Program, ParseErrors> = try {
+        .Ok(compile_with("1 + 2 + 3 + 4 + 5 + 6", opts2)?)
+    } catch {
+        e => .Err(e),
+    }
+    assert res2.is_err()
+}
+
+test "program static references" {
+    let p1: Program = compile("size(foo) > 0 && [1, 2].map(x, x + bar) == [3, 4]")?
+    let refs1: ProgramReferences = p1.references()
+    assert refs1.has_variable("foo")
+    assert refs1.has_variable("bar")
+    assert !refs1.has_variable("x")
+    assert refs1.has_function("size")
+
+    // Absolute identifier inside comprehension still references the outer variable
+    let p2: Program = compile("[1].map(x, .x)")?
+    assert p2.references().has_variable("x")
+
+    // Built-in type names are not reported as user variables
+    let p3: Program = compile("type(val) == int")?
+    assert p3.references().has_variable("val")
+    assert !p3.references().has_variable("int")
+}

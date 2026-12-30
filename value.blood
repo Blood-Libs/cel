@@ -1,0 +1,786 @@
+/// CEL runtime value model, HashDoS-resistant map (`std.SecureMap`), structs,
+/// heterogeneous numeric equality/ordering, and checked overflow-safe arithmetic.
+namespace cel
+
+/// Default deterministic SipHash key for `caps: []` pure operation.
+/// Callers with host entropy may supply a per-request key via `CelMap.with_key`.
+priv fn default_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x43u8, 0x45u8, 0x4Cu8, 0x2Du8, 0x42u8, 0x4Cu8, 0x4Fu8, 0x4Fu8,
+        0x44u8, 0x2Du8, 0x56u8, 0x30u8, 0x32u8, 0x36u8, 0x5Au8, 0xA5u8,
+    ])
+}
+
+/// Valid CEL map keys (`int`, `uint`, `bool`, `string`).
+@derive(Eq, Hash, Show)
+pub enum MapKey {
+    Int(i64),
+    UInt(u64),
+    Bool(bool),
+    String(str),
+}
+
+impl std.SipHash for MapKey {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
+        match x {
+            .Int(i) => {
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(9)
+                buf.push_byte(1u8)
+                buf.push_u64_le(i.to_u64())
+                key.hash13(buf.view_of())
+            },
+            .UInt(u) => {
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(9)
+                buf.push_byte(2u8)
+                buf.push_u64_le(u)
+                key.hash13(buf.view_of())
+            },
+            .Bool(b) => key.hash13_le(if b { 0x0103u64 } else { 0x0003u64 }, 2u64),
+            .String(s) => {
+                let sb: [u8] = s
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sb.len + 1)
+                buf.push_byte(4u8)
+                buf.push_bytes(sb)
+                key.hash13(buf.view_of())
+            },
+        }
+    }
+}
+
+pub fn MapKey.to_value(k: MapKey) -> Value {
+    match k {
+        .Int(i) => Value.Int(i),
+        .UInt(u) => Value.UInt(u),
+        .Bool(b) => Value.Bool(b),
+        .String(s) => Value.String(s.clone()),
+    }
+}
+
+pub fn MapKey.format(k: MapKey) -> str {
+    match k {
+        .Int(i) => "$i",
+        .UInt(u) => "$u",
+        .Bool(b) => if b { "true" } else { "false" },
+        .String(s) => s.clone(),
+    }
+}
+
+/// HashDoS-safe CEL map backed by `std.SecureMap<MapKey, Value>`.
+pub struct CelMap {
+    priv entries: std.SecureMap<MapKey, Value>,
+}
+
+pub fn CelMap.new() -> CelMap {
+    CelMap { entries: std.SecureMap.with_key<MapKey, Value>(default_sip_key()) }
+}
+
+pub fn CelMap.with_key(key: std.crypto.SipKey) -> CelMap {
+    CelMap { entries: std.SecureMap.with_key<MapKey, Value>(key) }
+}
+
+pub fn CelMap.with_capacity(cap: u64) -> CelMap {
+    CelMap { entries: std.SecureMap.with_key_and_capacity<MapKey, Value>(default_sip_key(), cap) }
+}
+
+pub fn CelMap.len(m: CelMap) -> u64 {
+    m.entries.len()
+}
+
+pub fn CelMap.is_empty(m: CelMap) -> bool {
+    m.entries.is_empty()
+}
+
+pub fn CelMap.insert(mut m: CelMap, move key: MapKey, move val: Value) {
+    m.entries.insert(move key, move val)
+}
+
+pub fn CelMap.insert_str(mut m: CelMap, key: str, move val: Value) {
+    m.entries.insert(MapKey.String(key.clone()), move val)
+}
+
+/// Exact lookup by `MapKey` without cross-type numeric fallback.
+pub fn CelMap.get_exact_view(m: CelMap, key: MapKey) -> Option<view Value> {
+    m.entries.get_view(key)
+}
+
+/// Lossless CEL-spec map key lookup: tries exact key first, then numeric cross-type fallback
+/// (`int` <-> `uint`, or `double` -> exact `int` / exact `uint`).
+pub fn CelMap.lookup_view(m: CelMap, key: Value) -> Option<view Value> {
+    match key {
+        .String(s) => m.entries.get_view(MapKey.String(s.clone())),
+        .Bool(b) => m.entries.get_view(MapKey.Bool(b)),
+        .Int(i) => {
+            if m.entries.get_view(MapKey.Int(i)) is .Some(v) {
+                return .Some(v)
+            }
+            if i >= 0 {
+                return m.entries.get_view(MapKey.UInt(i.to_u64()))
+            }
+            .None
+        },
+        .UInt(u) => {
+            if m.entries.get_view(MapKey.UInt(u)) is .Some(v) {
+                return .Some(v)
+            }
+            if u <= std.i64.MAX.to_u64() {
+                return m.entries.get_view(MapKey.Int(u.to_i64()))
+            }
+            .None
+        },
+        .Float(d) => {
+            if double_to_int_lossless(d) is .Some(i) {
+                if m.entries.get_view(MapKey.Int(i)) is .Some(v) {
+                    return .Some(v)
+                }
+            }
+            if double_to_uint_lossless(d) is .Some(u) {
+                if m.entries.get_view(MapKey.UInt(u)) is .Some(v) {
+                    return .Some(v)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Whether `m` contains `key` (including cross-numeric equivalence `1` == `1u`).
+pub fn CelMap.has_key(m: CelMap, key: MapKey) -> bool {
+    m.lookup_view(key.to_value()).is_some()
+}
+
+pub fn CelMap.keys_view(m: CelMap) -> [MapKey] {
+    m.entries.keys_view()
+}
+
+pub fn CelMap.values_view(m: CelMap) -> [Value] {
+    m.entries.values_view()
+}
+
+/// Named CEL struct/message value with HashDoS-safe field storage.
+pub struct CelStruct {
+    pub type_name: str,
+    priv fields: std.SecureMap<str, Value>,
+}
+
+pub fn CelStruct.new(type_name: str) -> CelStruct {
+    CelStruct {
+        type_name: type_name.clone(),
+        fields: std.SecureMap.with_key<str, Value>(default_sip_key()),
+    }
+}
+
+pub fn CelStruct.set_field(mut s: CelStruct, name: str, move val: Value) {
+    s.fields.insert(name.clone(), move val)
+}
+
+pub fn CelStruct.get_field_view(s: CelStruct, name: str) -> Option<view Value> {
+    s.fields.get_view_str(name)
+}
+
+pub fn CelStruct.has_field(s: CelStruct, name: str) -> bool {
+    s.fields.contains_str(name)
+}
+
+pub fn CelStruct.field_count(s: CelStruct) -> u64 {
+    s.fields.len()
+}
+
+pub fn CelStruct.field_names_view(s: CelStruct) -> [str] {
+    s.fields.keys_view()
+}
+
+pub fn CelStruct.field_values_view(s: CelStruct) -> [Value] {
+    s.fields.values_view()
+}
+
+/// Dynamic CEL runtime value covering all standard CEL types.
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    String(str),
+    Bytes(Vec<u8>),
+    List(Vec<Value>),
+    Map(CelMap),
+    Struct(CelStruct),
+    Timestamp(Timestamp),
+    Duration(Duration),
+    Type(str),
+}
+
+// --- Convenience constructors ---
+
+pub fn Value.null() -> Value { Value.Null }
+pub fn Value.bool(b: bool) -> Value { Value.Bool(b) }
+pub fn Value.int(i: i64) -> Value { Value.Int(i) }
+pub fn Value.uint(u: u64) -> Value { Value.UInt(u) }
+pub fn Value.float(f: f64) -> Value { Value.Float(f) }
+pub fn Value.string(s: str) -> Value { Value.String(s.clone()) }
+pub fn Value.bytes(move b: Vec<u8>) -> Value { Value.Bytes(move b) }
+pub fn Value.list(move xs: Vec<Value>) -> Value { Value.List(move xs) }
+pub fn Value.map(move m: CelMap) -> Value { Value.Map(move m) }
+pub fn Value.struct_val(move s: CelStruct) -> Value { Value.Struct(move s) }
+pub fn Value.timestamp(t: Timestamp) -> Value { Value.Timestamp(t) }
+pub fn Value.duration(d: Duration) -> Value { Value.Duration(d) }
+pub fn Value.type_val(name: str) -> Value { Value.Type(name.clone()) }
+
+/// Runtime CEL type name as reported by `type(x)` and overload errors.
+pub fn Value.type_name(v: Value) -> str {
+    match v {
+        .Null => "null_type",
+        .Bool(_) => "bool",
+        .Int(_) => "int",
+        .UInt(_) => "uint",
+        .Float(_) => "double",
+        .String(_) => "string",
+        .Bytes(_) => "bytes",
+        .List(_) => "list",
+        .Map(_) => "map",
+        .Struct(s) => s.type_name.clone(),
+        .Timestamp(_) => "google.protobuf.Timestamp",
+        .Duration(_) => "google.protobuf.Duration",
+        .Type(_) => "type",
+    }
+}
+
+/// Converts a value to a valid CEL map key, failing `UnsupportedKeyType` otherwise.
+pub fn Value.to_map_key(v: Value) -> MapKey fails { ExecError } {
+    match v {
+        .Int(i) => MapKey.Int(i),
+        .UInt(u) => MapKey.UInt(u),
+        .Bool(b) => MapKey.Bool(b),
+        .String(s) => MapKey.String(s.clone()),
+        other => fail ExecError.UnsupportedKeyType { got: other.type_name() },
+    }
+}
+
+pub fn Value.is_lookup_key(v: Value) -> bool {
+    match v {
+        .Int(_) => true,
+        .UInt(_) => true,
+        .Bool(_) => true,
+        .String(_) => true,
+        .Float(_) => true,
+        _ => false,
+    }
+}
+
+// --- IEEE 754 helpers ---
+
+pub fn f64_is_nan(x: f64) -> bool {
+    let mag: u64 = x.to_bits() & (std.f64.SIGN - 1u64)
+    mag > std.f64.INF
+}
+
+pub fn f64_is_infinite(x: f64) -> bool {
+    let mag: u64 = x.to_bits() & (std.f64.SIGN - 1u64)
+    mag == std.f64.INF
+}
+
+pub fn f64_is_finite(x: f64) -> bool {
+    let mag: u64 = x.to_bits() & (std.f64.SIGN - 1u64)
+    mag < std.f64.INF
+}
+
+/// `2^63` as `f64` (exact: `9223372036854775808.0`).
+pub const F64_TWO_POW_63: f64 = 9223372036854775808.0
+/// `-2^63` as `f64` (exact: `-9223372036854775808.0`).
+pub const F64_NEG_TWO_POW_63: f64 = -9223372036854775808.0
+/// `2^64` as `f64` (exact: `18446744073709551616.0`).
+pub const F64_TWO_POW_64: f64 = 18446744073709551616.0
+
+/// Lossless `f64 -> i64` conversion matching `cel-go` / `cel-rust`
+/// (strictly inside `(-2^63, 2^63)` and exact round-trip).
+pub fn double_to_int_lossless(d: f64) -> Option<i64> {
+    if f64_is_nan(d) {
+        return .None
+    }
+    if d > F64_NEG_TWO_POW_63 && d < F64_TWO_POW_63 {
+        let i: i64 = d.to_i64()
+        if i.to_f64() == d {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Lossless `f64 -> u64` conversion matching `cel-go` / `cel-rust`
+/// (in `[0.0, 2^64)` and exact round-trip).
+pub fn double_to_uint_lossless(d: f64) -> Option<u64> {
+    if f64_is_nan(d) {
+        return .None
+    }
+    if d >= 0.0 && d < F64_TWO_POW_64 {
+        let u: u64 = d.to_u64()
+        if u.to_f64() == d {
+            return .Some(u)
+        }
+    }
+    .None
+}
+
+// --- Structural `Eq` and `Show` for host/test assertions ---
+
+impl Eq for CelMap {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.entries.len() != b.entries.len() {
+            return false
+        }
+        let ks: [MapKey] = a.entries.keys_view()
+        let vs: [Value] = a.entries.values_view()
+        for i in 0..ks.len {
+            let .Some(bv) = b.entries.get_view(ks[i]) else {
+                return false
+            }
+            if vs[i] != bv {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl Eq for CelStruct {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.type_name != b.type_name || a.fields.len() != b.fields.len() {
+            return false
+        }
+        let ks: [str] = a.fields.keys_view()
+        let vs: [Value] = a.fields.values_view()
+        for i in 0..ks.len {
+            let .Some(bv) = b.fields.get_view_str(ks[i]) else {
+                return false
+            }
+            if vs[i] != bv {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl Eq for Value {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.Null, .Null) => true,
+            (.Bool(x), .Bool(y)) => x == y,
+            (.Int(x), .Int(y)) => x == y,
+            (.UInt(x), .UInt(y)) => x == y,
+            (.Float(x), .Float(y)) => {
+                if f64_is_nan(x) && f64_is_nan(y) {
+                    true
+                } else {
+                    x == y
+                }
+            },
+            (.String(x), .String(y)) => x == y,
+            (.Bytes(x), .Bytes(y)) => x == y,
+            (.List(x), .List(y)) => x == y,
+            (.Map(x), .Map(y)) => x == y,
+            (.Struct(x), .Struct(y)) => x == y,
+            (.Timestamp(x), .Timestamp(y)) => x == y,
+            (.Duration(x), .Duration(y)) => x == y,
+            (.Type(x), .Type(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+impl std.Show for Value {
+    fn show(v: Self, mut s: str) {
+        match v {
+            .Null => s.push("null"),
+            .Bool(b) => s.push(if b { "true" } else { "false" }),
+            .Int(i) => std.text.push_i64(mut s, i),
+            .UInt(u) => {
+                std.text.push_u64(mut s, u)
+                s.push("u")
+            },
+            .Float(f) => s.push("$f"),
+            .String(t) => {
+                s.push("\"")
+                s.push(t)
+                s.push("\"")
+            },
+            .Bytes(bs) => {
+                s.push("b[len=")
+                std.text.push_u64(mut s, bs.len())
+                s.push("]")
+            },
+            .List(xs) => {
+                s.push("[")
+                for i in 0..xs.len() {
+                    if i > 0 { s.push(", ") }
+                    std.Show.show(xs[i], mut s)
+                }
+                s.push("]")
+            },
+            .Map(m) => {
+                s.push("{")
+                let ks: [MapKey] = m.keys_view()
+                let vs: [Value] = m.values_view()
+                for i in 0..ks.len {
+                    if i > 0 { s.push(", ") }
+                    std.Show.show(ks[i], mut s)
+                    s.push(": ")
+                    std.Show.show(vs[i], mut s)
+                }
+                s.push("}")
+            },
+            .Struct(st) => {
+                s.push(st.type_name)
+                s.push("{")
+                let ks: [str] = st.field_names_view()
+                let vs: [Value] = st.field_values_view()
+                for i in 0..ks.len {
+                    if i > 0 { s.push(", ") }
+                    s.push(ks[i])
+                    s.push(": ")
+                    std.Show.show(vs[i], mut s)
+                }
+                s.push("}")
+            },
+            .Timestamp(t) => {
+                s.push("timestamp(\"")
+                s.push(format_timestamp(t))
+                s.push("\")")
+            },
+            .Duration(d) => {
+                s.push("duration(\"")
+                s.push(format_duration(d))
+                s.push("\")")
+            },
+            .Type(t) => {
+                s.push("type(")
+                s.push(t)
+                s.push(")")
+            },
+        }
+    }
+}
+
+// --- CEL-spec heterogeneous equality & ordering ---
+
+priv fn cmp_i64_u64(a: i64, b: u64) -> Ordering {
+    if a < 0 {
+        Ordering.Less
+    } else {
+        std.Ord.cmp(a.to_u64(), b)
+    }
+}
+
+priv fn cmp_u64_i64(a: u64, b: i64) -> Ordering {
+    if b < 0 {
+        Ordering.Greater
+    } else {
+        std.Ord.cmp(a, b.to_u64())
+    }
+}
+
+priv fn cmp_f64_ordered(a: f64, b: f64) -> Option<Ordering> {
+    if f64_is_nan(a) || f64_is_nan(b) {
+        return .None
+    }
+    if a < b {
+        .Some(Ordering.Less)
+    } else if a > b {
+        .Some(Ordering.Greater)
+    } else {
+        .Some(Ordering.Equal)
+    }
+}
+
+/// CEL-spec heterogeneous comparison between `i64` and `f64`
+/// (matches `cel-spec`, `cel-go`, and `cel-rust`: converts integer to `f64`; `NaN` returns `.None`).
+priv fn cmp_i64_f64(a: i64, b: f64) -> Option<Ordering> {
+    if f64_is_nan(b) {
+        return .None
+    }
+    cmp_f64_ordered(a.to_f64(), b)
+}
+
+/// CEL-spec heterogeneous comparison between `u64` and `f64`
+/// (matches `cel-spec`, `cel-go`, and `cel-rust`: converts unsigned integer to `f64`; `NaN` returns `.None`).
+priv fn cmp_u64_f64(a: u64, b: f64) -> Option<Ordering> {
+    if f64_is_nan(b) {
+        return .None
+    }
+    cmp_f64_ordered(a.to_f64(), b)
+}
+
+/// CEL heterogeneous equality (`==`):
+/// - `1 == 1u == 1.0`, `0 == -0.0`
+/// - `NaN == NaN` is `false`, `NaN == 0` is `false`
+/// - Lists compare elementwise with `cel_eq`
+/// - Maps compare with numeric key fallback and `cel_eq` on values
+/// - Structs compare by `type_name` and fields with `cel_eq`
+pub fn cel_eq(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.UInt(x), .UInt(y)) => x == y,
+        (.Float(x), .Float(y)) => !f64_is_nan(x) && !f64_is_nan(y) && x == y,
+        (.Int(x), .UInt(y)) => cmp_i64_u64(x, y) is .Equal,
+        (.UInt(x), .Int(y)) => cmp_u64_i64(x, y) is .Equal,
+        (.Int(x), .Float(y)) => cmp_i64_f64(x, y) is .Some(.Equal),
+        (.Float(x), .Int(y)) => cmp_i64_f64(y, x) is .Some(.Equal),
+        (.UInt(x), .Float(y)) => cmp_u64_f64(x, y) is .Some(.Equal),
+        (.Float(x), .UInt(y)) => cmp_u64_f64(y, x) is .Some(.Equal),
+        (.String(x), .String(y)) => x == y,
+        (.Bytes(x), .Bytes(y)) => x == y,
+        (.Timestamp(x), .Timestamp(y)) => x == y,
+        (.Duration(x), .Duration(y)) => x == y,
+        (.Type(x), .Type(y)) => x == y,
+        (.List(xs), .List(ys)) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0..xs.len() {
+                if !cel_eq(xs[i], ys[i]) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Map(xm), .Map(ym)) => {
+            if xm.len() != ym.len() {
+                return false
+            }
+            let ks: [MapKey] = xm.keys_view()
+            let vs: [Value] = xm.values_view()
+            for i in 0..ks.len {
+                let .Some(yv) = ym.lookup_view(ks[i].to_value()) else {
+                    return false
+                }
+                if !cel_eq(vs[i], yv) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Struct(xs), .Struct(ys)) => {
+            if xs.type_name != ys.type_name || xs.field_count() != ys.field_count() {
+                return false
+            }
+            let ks: [str] = xs.field_names_view()
+            let vs: [Value] = xs.field_values_view()
+            for i in 0..ks.len {
+                let .Some(yv) = ys.get_field_view(ks[i]) else {
+                    return false
+                }
+                if !cel_eq(vs[i], yv) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn cmp_bytes(a: [u8], b: [u8]) -> Ordering {
+    let min_len: u64 = if a.len < b.len { a.len } else { b.len }
+    for i in 0..min_len {
+        if a[i] < b[i] { return Ordering.Less }
+        if a[i] > b[i] { return Ordering.Greater }
+    }
+    std.Ord.cmp(a.len, b.len)
+}
+
+/// CEL ordering comparison for `<`, `<=`, `>`, `>=`.
+/// Returns `.None` when a `NaN` meets a number (making all 4 relational ops `false`).
+/// Fails `NoSuchOverload` for incomparable types.
+pub fn cel_cmp(op: str, a: Value, b: Value) -> Option<Ordering> fails { ExecError } {
+    match (a, b) {
+        (.Bool(x), .Bool(y)) => .Some(std.Ord.cmp(x, y)),
+        (.Int(x), .Int(y)) => .Some(std.Ord.cmp(x, y)),
+        (.UInt(x), .UInt(y)) => .Some(std.Ord.cmp(x, y)),
+        (.Float(x), .Float(y)) => cmp_f64_ordered(x, y),
+        (.Int(x), .UInt(y)) => .Some(cmp_i64_u64(x, y)),
+        (.UInt(x), .Int(y)) => .Some(cmp_u64_i64(x, y)),
+        (.Int(x), .Float(y)) => cmp_i64_f64(x, y),
+        (.Float(x), .Int(y)) => {
+            match cmp_i64_f64(y, x) {
+                .Some(.Less) => .Some(Ordering.Greater),
+                .Some(.Greater) => .Some(Ordering.Less),
+                .Some(.Equal) => .Some(Ordering.Equal),
+                .None => .None,
+            }
+        },
+        (.UInt(x), .Float(y)) => cmp_u64_f64(x, y),
+        (.Float(x), .UInt(y)) => {
+            match cmp_u64_f64(y, x) {
+                .Some(.Less) => .Some(Ordering.Greater),
+                .Some(.Greater) => .Some(Ordering.Less),
+                .Some(.Equal) => .Some(Ordering.Equal),
+                .None => .None,
+            }
+        },
+        (.String(x), .String(y)) => .Some(std.text.cmp(x, y)),
+        (.Bytes(x), .Bytes(y)) => .Some(cmp_bytes(x.view_of(), y.view_of())),
+        (.Timestamp(x), .Timestamp(y)) => .Some(std.Ord.cmp(x, y)),
+        (.Duration(x), .Duration(y)) => .Some(std.Ord.cmp(x, y)),
+        _ => fail ExecError.no_such_overload(op, [a.type_name(), b.type_name()], false),
+    }
+}
+
+// --- Checked arithmetic (never traps on overflow or div-by-zero!) ---
+
+pub fn cel_add(a: Value, b: Value) -> Value fails { ExecError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => {
+            let r: i64 = try {
+                x.checked_add(y)?
+            } catch {
+                std.Overflow { .. } => fail ExecError.Overflow { op: "add", detail: "$x + $y" },
+            }
+            Value.Int(r)
+        },
+        (.UInt(x), .UInt(y)) => {
+            let r: u64 = try {
+                x.checked_add(y)?
+            } catch {
+                std.Overflow { .. } => fail ExecError.Overflow { op: "add", detail: "$x + $y" },
+            }
+            Value.UInt(r)
+        },
+        (.Float(x), .Float(y)) => Value.Float(x + y),
+        (.String(x), .String(y)) => {
+            let out: str = std.text.with_capacity(x.len() + y.len())
+            out.push(x)
+            out.push(y)
+            Value.String(move out)
+        },
+        (.Bytes(x), .Bytes(y)) => {
+            let out: Vec<u8> = Vec.with_capacity(x.len() + y.len())
+            for bx in x { out.push(bx) }
+            for by in y { out.push(by) }
+            Value.Bytes(move out)
+        },
+        (.List(xs), .List(ys)) => {
+            let out: Vec<Value> = Vec.with_capacity(xs.len() + ys.len())
+            for ex in xs { out.push(ex.clone()) }
+            for ey in ys { out.push(ey.clone()) }
+            Value.List(move out)
+        },
+        (.Duration(x), .Duration(y)) => Value.Duration(x.add(y)?),
+        (.Timestamp(t), .Duration(d)) => Value.Timestamp(t.add_duration(d)?),
+        (.Duration(d), .Timestamp(t)) => Value.Timestamp(t.add_duration(d)?),
+        _ => fail ExecError.no_such_overload("_+_", [a.type_name(), b.type_name()], false),
+    }
+}
+
+pub fn cel_sub(a: Value, b: Value) -> Value fails { ExecError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => {
+            let r: i64 = try {
+                x.checked_sub(y)?
+            } catch {
+                std.Overflow { .. } => fail ExecError.Overflow { op: "sub", detail: "$x - $y" },
+            }
+            Value.Int(r)
+        },
+        (.UInt(x), .UInt(y)) => {
+            let r: u64 = try {
+                x.checked_sub(y)?
+            } catch {
+                std.Overflow { .. } => fail ExecError.Overflow { op: "sub", detail: "$x - $y" },
+            }
+            Value.UInt(r)
+        },
+        (.Float(x), .Float(y)) => Value.Float(x - y),
+        (.Duration(x), .Duration(y)) => Value.Duration(x.sub(y)?),
+        (.Timestamp(t), .Duration(d)) => Value.Timestamp(t.sub_duration(d)?),
+        (.Timestamp(x), .Timestamp(y)) => Value.Duration(x.sub_timestamp(y)?),
+        _ => fail ExecError.no_such_overload("_-_", [a.type_name(), b.type_name()], false),
+    }
+}
+
+pub fn cel_mul(a: Value, b: Value) -> Value fails { ExecError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => {
+            let r: i64 = try {
+                x.checked_mul(y)?
+            } catch {
+                std.Overflow { .. } => fail ExecError.Overflow { op: "mul", detail: "$x * $y" },
+            }
+            Value.Int(r)
+        },
+        (.UInt(x), .UInt(y)) => {
+            let r: u64 = try {
+                x.checked_mul(y)?
+            } catch {
+                std.Overflow { .. } => fail ExecError.Overflow { op: "mul", detail: "$x * $y" },
+            }
+            Value.UInt(r)
+        },
+        (.Float(x), .Float(y)) => Value.Float(x * y),
+        _ => fail ExecError.no_such_overload("_*_", [a.type_name(), b.type_name()], false),
+    }
+}
+
+pub fn cel_div(a: Value, b: Value) -> Value fails { ExecError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => {
+            let r: i64 = try {
+                x.checked_div(y)?
+            } catch {
+                std.DivByZero { .. } => fail ExecError.DivisionByZero,
+                std.Overflow { .. } => fail ExecError.Overflow { op: "div", detail: "$x / $y" },
+            }
+            Value.Int(r)
+        },
+        (.UInt(x), .UInt(y)) => {
+            let r: u64 = try {
+                x.checked_div(y)?
+            } catch {
+                std.DivByZero { .. } => fail ExecError.DivisionByZero,
+            }
+            Value.UInt(r)
+        },
+        (.Float(x), .Float(y)) => Value.Float(x / y),
+        _ => fail ExecError.no_such_overload("_/_", [a.type_name(), b.type_name()], false),
+    }
+}
+
+pub fn cel_rem(a: Value, b: Value) -> Value fails { ExecError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => {
+            let r: i64 = try {
+                x.checked_rem(y)?
+            } catch {
+                std.DivByZero { .. } => fail ExecError.RemainderByZero,
+                std.Overflow { .. } => fail ExecError.Overflow { op: "rem", detail: "$x % $y" },
+            }
+            Value.Int(r)
+        },
+        (.UInt(x), .UInt(y)) => {
+            let r: u64 = try {
+                x.checked_rem(y)?
+            } catch {
+                std.DivByZero { .. } => fail ExecError.RemainderByZero,
+            }
+            Value.UInt(r)
+        },
+        _ => fail ExecError.no_such_overload("_%_", [a.type_name(), b.type_name()], false),
+    }
+}
+
+pub fn cel_neg(a: Value) -> Value fails { ExecError } {
+    match a {
+        .Int(x) => {
+            let r: i64 = try {
+                x.checked_neg()?
+            } catch {
+                std.Overflow { .. } => fail ExecError.Overflow { op: "negate", detail: "-($x)" },
+            }
+            Value.Int(r)
+        },
+        .Float(x) => Value.Float(-x),
+        _ => fail ExecError.no_such_overload("-_", [a.type_name()], false),
+    }
+}

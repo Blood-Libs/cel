@@ -1,0 +1,157 @@
+/// Execution context, evaluation resource limits, and Blood-idiomatic
+/// `service CelExtensions` for custom functions without stored closures.
+namespace cel
+
+/// Outcome of a custom function lookup in `service CelExtensions`.
+pub enum ExtOutcome {
+    Handled(Value),
+    NotFound,
+}
+
+/// Pure Blood service interface for extending CEL with custom global and receiver
+/// functions without storing closures or using `dyn Trait`.
+///
+/// Implement a `layer MyExt: cel.CelExtensions` and run via
+/// `provide { MyExt } { program.execute_with_extensions(ctx)? }`.
+pub service CelExtensions default CelExtensions.None {
+    fn call_global(name: str, args: [Value]) -> ExtOutcome fails { ExecError }
+    fn call_member(target: Value, name: str, args: [Value]) -> ExtOutcome fails { ExecError }
+}
+
+/// Default empty extension layer that delegates every call to CEL stdlib only.
+pub layer CelExtensions.None: CelExtensions {
+    fn call_global(_name: str, _args: [Value]) -> ExtOutcome fails { ExecError } {
+        ExtOutcome.NotFound
+    }
+
+    fn call_member(_target: Value, _name: str, _args: [Value]) -> ExtOutcome fails { ExecError } {
+        ExtOutcome.NotFound
+    }
+}
+
+/// Configurable execution budgets enforcing CEL's non-Turing-complete termination guarantees.
+@derive(Copy, Eq, Show)
+pub struct EvalLimits {
+    pub max_steps: u64 = 100000,
+    pub max_iterations: u64 = 10000,
+    pub max_depth: u64 = 64,
+}
+
+pub fn EvalLimits.default() -> EvalLimits {
+    EvalLimits {}
+}
+
+/// Runtime variable environment and execution options for evaluating a compiled `Program`.
+pub struct Context {
+    priv vars: std.SecureMap<str, Value>,
+    priv container: str,
+    priv error_on_duplicate_map_keys: bool,
+    priv limits: EvalLimits,
+}
+
+pub fn Context.new() -> Context {
+    Context {
+        vars: std.SecureMap.with_key<str, Value>(default_sip_key()),
+        container: "",
+        error_on_duplicate_map_keys: true,
+        limits: EvalLimits.default(),
+    }
+}
+
+/// Create a `Context` backed by an explicit 128-bit `SipKey` for HashDoS-hardened host deployments.
+pub fn Context.with_seed(key: std.crypto.SipKey) -> Context {
+    Context {
+        vars: std.SecureMap.with_key<str, Value>(key),
+        container: "",
+        error_on_duplicate_map_keys: true,
+        limits: EvalLimits.default(),
+    }
+}
+
+pub fn Context.set(mut ctx: Context, name: str, move val: Value) {
+    ctx.vars.insert(name.clone(), move val)
+}
+
+pub fn Context.set_null(mut ctx: Context, name: str) {
+    ctx.vars.insert(name.clone(), Value.Null)
+}
+
+pub fn Context.set_bool(mut ctx: Context, name: str, val: bool) {
+    ctx.vars.insert(name.clone(), Value.Bool(val))
+}
+
+pub fn Context.set_int(mut ctx: Context, name: str, val: i64) {
+    ctx.vars.insert(name.clone(), Value.Int(val))
+}
+
+pub fn Context.set_uint(mut ctx: Context, name: str, val: u64) {
+    ctx.vars.insert(name.clone(), Value.UInt(val))
+}
+
+pub fn Context.set_float(mut ctx: Context, name: str, val: f64) {
+    ctx.vars.insert(name.clone(), Value.Float(val))
+}
+
+pub fn Context.set_string(mut ctx: Context, name: str, val: str) {
+    ctx.vars.insert(name.clone(), Value.String(val.clone()))
+}
+
+pub fn Context.set_bytes(mut ctx: Context, name: str, move val: Vec<u8>) {
+    ctx.vars.insert(name.clone(), Value.Bytes(move val))
+}
+
+pub fn Context.set_list(mut ctx: Context, name: str, move val: Vec<Value>) {
+    ctx.vars.insert(name.clone(), Value.List(move val))
+}
+
+pub fn Context.set_map(mut ctx: Context, name: str, move val: CelMap) {
+    ctx.vars.insert(name.clone(), Value.Map(move val))
+}
+
+pub fn Context.set_struct(mut ctx: Context, name: str, move val: CelStruct) {
+    ctx.vars.insert(name.clone(), Value.Struct(move val))
+}
+
+pub fn Context.set_timestamp(mut ctx: Context, name: str, val: Timestamp) {
+    ctx.vars.insert(name.clone(), Value.Timestamp(val))
+}
+
+pub fn Context.set_duration(mut ctx: Context, name: str, val: Duration) {
+    ctx.vars.insert(name.clone(), Value.Duration(val))
+}
+
+pub fn Context.get_view(ctx: Context, name: str) -> Option<view Value> {
+    ctx.vars.get_view_str(name)
+}
+
+pub fn Context.contains(ctx: Context, name: str) -> bool {
+    ctx.vars.contains_str(name)
+}
+
+pub fn Context.remove(mut ctx: Context, name: str) -> Option<Value> {
+    ctx.vars.remove(name)
+}
+
+pub fn Context.set_container(mut ctx: Context, container: str) {
+    ctx.container = container.clone()
+}
+
+pub fn Context.container(ctx: Context) -> str {
+    ctx.container.clone()
+}
+
+pub fn Context.set_limits(mut ctx: Context, limits: EvalLimits) {
+    ctx.limits = limits
+}
+
+pub fn Context.limits(ctx: Context) -> EvalLimits {
+    ctx.limits
+}
+
+pub fn Context.set_error_on_duplicate_map_keys(mut ctx: Context, enable: bool) {
+    ctx.error_on_duplicate_map_keys = enable
+}
+
+pub fn Context.error_on_duplicate_map_keys(ctx: Context) -> bool {
+    ctx.error_on_duplicate_map_keys
+}

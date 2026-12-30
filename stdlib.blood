@@ -1,0 +1,392 @@
+/// CEL standard library built-in functions, type conversions, regex `matches()`,
+/// and timestamp/duration methods.
+namespace cel
+
+/// Resolve a built-in CEL type constant name (e.g., `int`, `google.protobuf.Timestamp`).
+pub fn resolve_builtin_type(name: str) -> Option<Value> {
+    if name == "int" || name == "uint" || name == "double" || name == "bool"
+        || name == "string" || name == "bytes" || name == "list" || name == "map"
+        || name == "null_type" || name == "type"
+        || name == "google.protobuf.Timestamp" || name == "google.protobuf.Duration"
+    {
+        return .Some(Value.Type(name.clone()))
+    }
+    .None
+}
+
+pub fn is_stdlib_global_name(name: str) -> bool {
+    name == "size" || name == "matches" || name == "int" || name == "uint"
+        || name == "double" || name == "string" || name == "bytes" || name == "bool"
+        || name == "type" || name == "dyn" || name == "timestamp" || name == "duration"
+}
+
+pub fn is_stdlib_member_name(name: str) -> bool {
+    name == "size" || name == "contains" || name == "startsWith" || name == "endsWith"
+        || name == "matches"
+        || name == "getFullYear" || name == "getMonth" || name == "getDayOfYear"
+        || name == "getDayOfMonth" || name == "getDate" || name == "getDayOfWeek"
+        || name == "getHours" || name == "getMinutes" || name == "getSeconds"
+        || name == "getMilliseconds"
+}
+
+priv fn regex_matches(haystack: str, pattern: str) -> bool fails { ExecError } {
+    let m: regex.Matcher = try {
+        regex.Matcher.compile(pattern, regex.CompileOptions { budget: regex.BudgetMode.Runtime })?
+    } catch {
+        regex.Refused { .. } => fail ExecError.function_error("matches", "'$pattern' not a valid regex"),
+    }
+    regex.is_match(m, haystack)
+}
+
+priv fn size_of_value(v: Value) -> Option<i64> {
+    match v {
+        .String(s) => {
+            let count: i64 = 0
+            for _ in s.chars() {
+                count = count + 1
+            }
+            .Some(count)
+        },
+        .Bytes(bs) => .Some(bs.len().to_i64()),
+        .List(xs) => .Some(xs.len().to_i64()),
+        .Map(m) => .Some(m.len().to_i64()),
+        _ => .None,
+    }
+}
+
+priv fn format_cel_double(d: f64) -> str {
+    if f64_is_nan(d) {
+        return "NaN"
+    }
+    if f64_is_infinite(d) {
+        return if d < 0.0 { "-Inf" } else { "+Inf" }
+    }
+    let raw: str = "$d"
+    if raw.ends_with(".0") && !raw.contains("e") && !raw.contains("E") {
+        return raw[0..raw.len() - 2].clone()
+    }
+    raw
+}
+
+priv fn convert_int(v: Value) -> Option<Result<Value, ExecError>> {
+    match v {
+        .Int(i) => .Some(.Ok(Value.Int(i))),
+        .UInt(u) => {
+            if u <= std.i64.MAX.to_u64() {
+                .Some(.Ok(Value.Int(u.to_i64())))
+            } else {
+                .Some(.Err(ExecError.function_error("int", "integer overflow")))
+            }
+        },
+        .Float(d) => {
+            if !f64_is_nan(d) && d > F64_NEG_TWO_POW_63 && d < F64_TWO_POW_63 {
+                .Some(.Ok(Value.Int(d.to_i64())))
+            } else {
+                .Some(.Err(ExecError.function_error("int", "integer overflow")))
+            }
+        },
+        .String(s) => {
+            let res: Result<Value, ExecError> = try {
+                .Ok(Value.Int(std.num.parse_i64(s)?))
+            } catch {
+                std.Malformed { .. } => .Err(ExecError.function_error("int", "string parse error: invalid integer '$s'")),
+                std.Overflow { .. } => .Err(ExecError.function_error("int", "integer overflow")),
+            }
+            .Some(move res)
+        },
+        .Timestamp(t) => .Some(.Ok(Value.Int(t.secs))),
+        _ => .None,
+    }
+}
+
+priv fn convert_uint(v: Value) -> Option<Result<Value, ExecError>> {
+    match v {
+        .UInt(u) => .Some(.Ok(Value.UInt(u))),
+        .Int(i) => {
+            if i >= 0 {
+                .Some(.Ok(Value.UInt(i.to_u64())))
+            } else {
+                .Some(.Err(ExecError.function_error("uint", "unsigned integer overflow")))
+            }
+        },
+        .Float(d) => {
+            if !f64_is_nan(d) && d >= 0.0 && d < F64_TWO_POW_64 {
+                .Some(.Ok(Value.UInt(d.to_u64())))
+            } else {
+                .Some(.Err(ExecError.function_error("uint", "unsigned integer overflow")))
+            }
+        },
+        .String(s) => {
+            if s.starts_with("+") {
+                return .Some(.Err(ExecError.function_error("uint", "string parse error: invalid uint '$s'")))
+            }
+            let res: Result<Value, ExecError> = try {
+                .Ok(Value.UInt(std.num.parse_u64(s)?))
+            } catch {
+                std.Malformed { .. } => .Err(ExecError.function_error("uint", "string parse error: invalid uint '$s'")),
+                std.Overflow { .. } => .Err(ExecError.function_error("uint", "unsigned integer overflow")),
+            }
+            .Some(move res)
+        },
+        _ => .None,
+    }
+}
+
+priv fn convert_double(v: Value) -> Option<Result<Value, ExecError>> {
+    match v {
+        .Float(d) => .Some(.Ok(Value.Float(d))),
+        .Int(i) => .Some(.Ok(Value.Float(i.to_f64()))),
+        .UInt(u) => .Some(.Ok(Value.Float(u.to_f64()))),
+        .String(s) => {
+            let res: Result<Value, ExecError> = try {
+                .Ok(Value.Float(std.num.parse_f64(s)?))
+            } catch {
+                std.Malformed { .. } => .Err(ExecError.function_error("double", "string parse error: invalid double '$s'")),
+            }
+            .Some(move res)
+        },
+        _ => .None,
+    }
+}
+
+priv fn convert_string(v: Value) -> Option<Result<Value, ExecError>> {
+    match v {
+        .String(s) => .Some(.Ok(Value.String(s.clone()))),
+        .Bool(b) => .Some(.Ok(Value.String(if b { "true" } else { "false" }))),
+        .Int(i) => .Some(.Ok(Value.String("$i"))),
+        .UInt(u) => .Some(.Ok(Value.String("$u"))),
+        .Float(d) => .Some(.Ok(Value.String(format_cel_double(d)))),
+        .Bytes(bs) => {
+            let res: Result<Value, ExecError> = try {
+                .Ok(Value.String(std.text.from_utf8_slice(bs.view_of())?))
+            } catch {
+                std.Malformed { .. } => .Err(ExecError.function_error("string", "invalid UTF-8 in bytes, cannot convert to string")),
+            }
+            .Some(move res)
+        },
+        .Timestamp(t) => .Some(.Ok(Value.String(format_timestamp(t)))),
+        .Duration(d) => .Some(.Ok(Value.String(format_duration(d)))),
+        _ => .None,
+    }
+}
+
+priv fn convert_bytes(v: Value) -> Option<Result<Value, ExecError>> {
+    match v {
+        .Bytes(bs) => .Some(.Ok(Value.Bytes(bs.clone()))),
+        .String(s) => .Some(.Ok(Value.Bytes(std.bytes.of_str(s)))),
+        _ => .None,
+    }
+}
+
+priv fn convert_bool(v: Value) -> Option<Result<Value, ExecError>> {
+    match v {
+        .Bool(b) => .Some(.Ok(Value.Bool(b))),
+        .String(s) => {
+            if s == "1" || s == "t" || s == "true" || s == "TRUE" || s == "True" {
+                .Some(.Ok(Value.Bool(true)))
+            } else if s == "0" || s == "f" || s == "false" || s == "FALSE" || s == "False" {
+                .Some(.Ok(Value.Bool(false)))
+            } else {
+                .Some(.Err(ExecError.function_error("bool", "Type conversion error from 'string' to 'bool'")))
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn convert_timestamp(v: Value) -> Option<Result<Value, ExecError>> {
+    match v {
+        .Timestamp(t) => .Some(.Ok(Value.Timestamp(t))),
+        .String(s) => {
+            let res: Result<Value, ExecError> = try {
+                .Ok(Value.Timestamp(parse_timestamp(s)?))
+            } catch {
+                e => .Err(e),
+            }
+            .Some(move res)
+        },
+        .Int(i) => {
+            let res: Result<Value, ExecError> = try {
+                .Ok(Value.Timestamp(Timestamp.from_unix(i, 0)?))
+            } catch {
+                e => .Err(e),
+            }
+            .Some(move res)
+        },
+        _ => .None,
+    }
+}
+
+priv fn convert_duration(v: Value) -> Option<Result<Value, ExecError>> {
+    match v {
+        .Duration(d) => .Some(.Ok(Value.Duration(d))),
+        .String(s) => {
+            let res: Result<Value, ExecError> = try {
+                .Ok(Value.Duration(parse_duration(s)?))
+            } catch {
+                e => .Err(e),
+            }
+            .Some(move res)
+        },
+        _ => .None,
+    }
+}
+
+/// Attempt to dispatch a global call to the CEL standard library.
+/// Returns `ExtOutcome.NotFound` if no built-in overload matched (allowing `CelExtensions` to try).
+pub fn call_stdlib_global(name: str, args: [Value]) -> ExtOutcome fails { ExecError } {
+    if name == "size" && args.len == 1 {
+        if size_of_value(args[0]) is .Some(n) {
+            return ExtOutcome.Handled(Value.Int(n))
+        }
+        return ExtOutcome.NotFound
+    }
+    if name == "matches" && args.len == 2 {
+        match (args[0], args[1]) {
+            (.String(hay), .String(pat)) => return ExtOutcome.Handled(Value.Bool(regex_matches(hay, pat)?)),
+            _ => return ExtOutcome.NotFound,
+        }
+    }
+    if name == "int" && args.len == 1 {
+        if convert_int(args[0]) is .Some(r) {
+            match move r {
+                .Ok(v) => return ExtOutcome.Handled(move v),
+                .Err(e) => fail e,
+            }
+        }
+        return ExtOutcome.NotFound
+    }
+    if name == "uint" && args.len == 1 {
+        if convert_uint(args[0]) is .Some(r) {
+            match move r {
+                .Ok(v) => return ExtOutcome.Handled(move v),
+                .Err(e) => fail e,
+            }
+        }
+        return ExtOutcome.NotFound
+    }
+    if name == "double" && args.len == 1 {
+        if convert_double(args[0]) is .Some(r) {
+            match move r {
+                .Ok(v) => return ExtOutcome.Handled(move v),
+                .Err(e) => fail e,
+            }
+        }
+        return ExtOutcome.NotFound
+    }
+    if name == "string" && args.len == 1 {
+        if convert_string(args[0]) is .Some(r) {
+            match move r {
+                .Ok(v) => return ExtOutcome.Handled(move v),
+                .Err(e) => fail e,
+            }
+        }
+        return ExtOutcome.NotFound
+    }
+    if name == "bytes" && args.len == 1 {
+        if convert_bytes(args[0]) is .Some(r) {
+            match move r {
+                .Ok(v) => return ExtOutcome.Handled(move v),
+                .Err(e) => fail e,
+            }
+        }
+        return ExtOutcome.NotFound
+    }
+    if name == "bool" && args.len == 1 {
+        if convert_bool(args[0]) is .Some(r) {
+            match move r {
+                .Ok(v) => return ExtOutcome.Handled(move v),
+                .Err(e) => fail e,
+            }
+        }
+        return ExtOutcome.NotFound
+    }
+    if name == "type" && args.len == 1 {
+        return ExtOutcome.Handled(Value.Type(args[0].type_name()))
+    }
+    if name == "dyn" && args.len == 1 {
+        return ExtOutcome.Handled(args[0].clone())
+    }
+    if name == "timestamp" && args.len == 1 {
+        if convert_timestamp(args[0]) is .Some(r) {
+            match move r {
+                .Ok(v) => return ExtOutcome.Handled(move v),
+                .Err(e) => fail e,
+            }
+        }
+        return ExtOutcome.NotFound
+    }
+    if name == "duration" && args.len == 1 {
+        if convert_duration(args[0]) is .Some(r) {
+            match move r {
+                .Ok(v) => return ExtOutcome.Handled(move v),
+                .Err(e) => fail e,
+            }
+        }
+        return ExtOutcome.NotFound
+    }
+    ExtOutcome.NotFound
+}
+
+priv fn extract_optional_tz(args: [Value]) -> Option<Option<str>> {
+    if args.len == 0 {
+        return .Some(.None)
+    }
+    if args.len == 1 {
+        if args[0] is .String(tz) {
+            return .Some(.Some(tz.clone()))
+        }
+    }
+    .None
+}
+
+/// Attempt to dispatch a member call `target.name(args...)` to the CEL standard library.
+/// Returns `ExtOutcome.NotFound` if no built-in overload matched (allowing `CelExtensions` to try).
+pub fn call_stdlib_member(target: Value, name: str, args: [Value]) -> ExtOutcome fails { ExecError } {
+    if name == "size" && args.len == 0 {
+        if size_of_value(target) is .Some(n) {
+            return ExtOutcome.Handled(Value.Int(n))
+        }
+        return ExtOutcome.NotFound
+    }
+
+    match target {
+        .String(s) => {
+            if args.len == 1 {
+                if args[0] is .String(arg) {
+                    if name == "contains" { return ExtOutcome.Handled(Value.Bool(s.contains(arg))) }
+                    if name == "startsWith" { return ExtOutcome.Handled(Value.Bool(s.starts_with(arg))) }
+                    if name == "endsWith" { return ExtOutcome.Handled(Value.Bool(s.ends_with(arg))) }
+                    if name == "matches" { return ExtOutcome.Handled(Value.Bool(regex_matches(s, arg)?)) }
+                }
+            }
+            ExtOutcome.NotFound
+        },
+        .Timestamp(t) => {
+            let .Some(tz) = extract_optional_tz(args) else {
+                return ExtOutcome.NotFound
+            }
+            if name == "getFullYear" { return ExtOutcome.Handled(Value.Int(t.get_full_year(tz)?)) }
+            if name == "getMonth" { return ExtOutcome.Handled(Value.Int(t.get_month(tz)?)) }
+            if name == "getDayOfYear" { return ExtOutcome.Handled(Value.Int(t.get_day_of_year(tz)?)) }
+            if name == "getDayOfMonth" { return ExtOutcome.Handled(Value.Int(t.get_day_of_month(tz)?)) }
+            if name == "getDate" { return ExtOutcome.Handled(Value.Int(t.get_date(tz)?)) }
+            if name == "getDayOfWeek" { return ExtOutcome.Handled(Value.Int(t.get_day_of_week(tz)?)) }
+            if name == "getHours" { return ExtOutcome.Handled(Value.Int(t.get_hours(tz)?)) }
+            if name == "getMinutes" { return ExtOutcome.Handled(Value.Int(t.get_minutes(tz)?)) }
+            if name == "getSeconds" { return ExtOutcome.Handled(Value.Int(t.get_seconds(tz)?)) }
+            if name == "getMilliseconds" { return ExtOutcome.Handled(Value.Int(t.get_milliseconds(tz)?)) }
+            ExtOutcome.NotFound
+        },
+        .Duration(d) => {
+            if args.len == 0 {
+                if name == "getHours" { return ExtOutcome.Handled(Value.Int(d.get_hours())) }
+                if name == "getMinutes" { return ExtOutcome.Handled(Value.Int(d.get_minutes())) }
+                if name == "getSeconds" { return ExtOutcome.Handled(Value.Int(d.get_seconds())) }
+                if name == "getMilliseconds" { return ExtOutcome.Handled(Value.Int(d.get_milliseconds())) }
+            }
+            ExtOutcome.NotFound
+        },
+        _ => ExtOutcome.NotFound,
+    }
+}

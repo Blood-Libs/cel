@@ -1,0 +1,908 @@
+/// Pure-Blood CEL `google.protobuf.Timestamp` and `google.protobuf.Duration`
+/// with CEL-spec range enforcement, RFC 3339 parsing/formatting, exact decimal
+/// duration parsing, checked arithmetic, and timezone-aware field extractors.
+namespace cel
+
+/// Earliest valid CEL timestamp: `0001-01-01T00:00:00Z`.
+pub const MIN_TIMESTAMP_SECS: i64 = -62135596800
+
+/// Latest valid CEL timestamp second: `9999-12-31T23:59:59Z` (nanos up to 999_999_999).
+pub const MAX_TIMESTAMP_SECS: i64 = 253402300799
+
+/// Maximum magnitude of a CEL `google.protobuf.Duration` in whole seconds (~10,000 years).
+pub const MAX_DURATION_SECS: i64 = 315576000000
+pub const MIN_DURATION_SECS: i64 = -315576000000
+
+priv const NANOS_PER_SEC: i64 = 1000000000
+priv const NANOS_PER_SEC_I32: i32 = 1000000000
+priv const SECS_PER_DAY: i64 = 86400
+priv const SECS_PER_HOUR: i64 = 3600
+priv const SECS_PER_MINUTE: i64 = 60
+
+/// A CEL `google.protobuf.Timestamp`: UTC Unix seconds (`MIN_TIMESTAMP_SECS..=MAX_TIMESTAMP_SECS`)
+/// plus non-negative sub-second nanoseconds (`0..=999_999_999`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Timestamp {
+    pub secs: i64,
+    pub nanos: i32,
+}
+
+/// A CEL `google.protobuf.Duration`: signed whole seconds (`MIN_DURATION_SECS..=MAX_DURATION_SECS`)
+/// and signed sub-second nanoseconds (`-999_999_999..=999_999_999`) sharing the sign of `secs`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Duration {
+    pub secs: i64,
+    pub nanos: i32,
+}
+
+/// Construct a validated `Timestamp` in CEL's `[0001-01-01T00:00:00Z, 9999-12-31T23:59:59.999999999Z]` range.
+pub fn Timestamp.from_unix(secs: i64, nanos: i32) -> Timestamp fails { ExecError } {
+    if nanos < 0 || nanos >= NANOS_PER_SEC_I32 {
+        fail ExecError.function_error("timestamp", "nanoseconds out of range")
+    }
+    if secs < MIN_TIMESTAMP_SECS || secs > MAX_TIMESTAMP_SECS {
+        fail ExecError.function_error("timestamp", "timestamp out of range")
+    }
+    Timestamp { secs, nanos }
+}
+
+/// Construct a validated `Duration` normalized to protobuf sign conventions.
+pub fn Duration.from_parts(secs: i64, nanos: i64) -> Duration fails { ExecError } {
+    normalize_duration(secs, nanos, "duration")?
+}
+
+pub fn Duration.zero() -> Duration {
+    Duration { secs: 0, nanos: 0 }
+}
+
+pub fn Duration.is_zero(d: Duration) -> bool {
+    d.secs == 0 && d.nanos == 0
+}
+
+priv fn normalize_duration(secs: i64, nanos: i64, op: str) -> Duration fails { ExecError } {
+    let carry: i64 = nanos / NANOS_PER_SEC
+    let rem: i64 = nanos % NANOS_PER_SEC
+    let s: i64 = try {
+        secs.checked_add(carry)?
+    } catch {
+        std.Overflow { .. } => fail ExecError.Overflow { op: op.clone(), detail: "duration overflow" },
+    }
+    if s > 0 && rem < 0 {
+        s = s - 1
+        rem = rem + NANOS_PER_SEC
+    } else if s < 0 && rem > 0 {
+        s = s + 1
+        rem = rem - NANOS_PER_SEC
+    }
+    if s < MIN_DURATION_SECS || s > MAX_DURATION_SECS {
+        fail ExecError.Overflow { op: op.clone(), detail: "duration out of range" }
+    }
+    Duration { secs: s, nanos: rem.to_i32() }
+}
+
+/// Checked addition of two CEL durations.
+pub fn Duration.add(a: Duration, b: Duration) -> Duration fails { ExecError } {
+    let s: i64 = try {
+        a.secs.checked_add(b.secs)?
+    } catch {
+        std.Overflow { .. } => fail ExecError.Overflow { op: "add", detail: "duration overflow" },
+    }
+    let n: i64 = a.nanos.to_i64() + b.nanos.to_i64()
+    normalize_duration(s, n, "add")?
+}
+
+/// Checked subtraction of two CEL durations.
+pub fn Duration.sub(a: Duration, b: Duration) -> Duration fails { ExecError } {
+    let s: i64 = try {
+        a.secs.checked_sub(b.secs)?
+    } catch {
+        std.Overflow { .. } => fail ExecError.Overflow { op: "sub", detail: "duration overflow" },
+    }
+    let n: i64 = a.nanos.to_i64() - b.nanos.to_i64()
+    normalize_duration(s, n, "sub")?
+}
+
+/// Checked `timestamp + duration` enforcing CEL's year 1..9999 bounds.
+pub fn Timestamp.add_duration(t: Timestamp, d: Duration) -> Timestamp fails { ExecError } {
+    shift_timestamp(t, d.secs, d.nanos.to_i64(), "add")?
+}
+
+/// Checked `timestamp - duration` enforcing CEL's year 1..9999 bounds.
+pub fn Timestamp.sub_duration(t: Timestamp, d: Duration) -> Timestamp fails { ExecError } {
+    shift_timestamp(t, -d.secs, -d.nanos.to_i64(), "sub")?
+}
+
+priv fn shift_timestamp(t: Timestamp, d_secs: i64, d_nanos: i64, op: str) -> Timestamp fails { ExecError } {
+    let n: i64 = t.nanos.to_i64() + d_nanos
+    let carry: i64 = 0
+    if n >= NANOS_PER_SEC {
+        n = n - NANOS_PER_SEC
+        carry = 1
+    } else if n < 0 {
+        n = n + NANOS_PER_SEC
+        carry = -1
+    }
+    let s0: i64 = try {
+        t.secs.checked_add(d_secs)?
+    } catch {
+        std.Overflow { .. } => fail ExecError.Overflow { op: op.clone(), detail: "timestamp overflow" },
+    }
+    let s: i64 = try {
+        s0.checked_add(carry)?
+    } catch {
+        std.Overflow { .. } => fail ExecError.Overflow { op: op.clone(), detail: "timestamp overflow" },
+    }
+    if s < MIN_TIMESTAMP_SECS || s > MAX_TIMESTAMP_SECS {
+        fail ExecError.Overflow { op: op.clone(), detail: "timestamp out of range" }
+    }
+    Timestamp { secs: s, nanos: n.to_i32() }
+}
+
+/// Checked `timestamp - timestamp -> duration`.
+pub fn Timestamp.sub_timestamp(a: Timestamp, b: Timestamp) -> Duration fails { ExecError } {
+    let s: i64 = try {
+        a.secs.checked_sub(b.secs)?
+    } catch {
+        std.Overflow { .. } => fail ExecError.Overflow { op: "sub", detail: "timestamp diff overflow" },
+    }
+    let n: i64 = a.nanos.to_i64() - b.nanos.to_i64()
+    normalize_duration(s, n, "sub")?
+}
+
+// --- Duration extractors (truncated toward zero, per CEL spec) ---
+
+pub fn Duration.get_hours(d: Duration) -> i64 {
+    d.secs / SECS_PER_HOUR
+}
+
+pub fn Duration.get_minutes(d: Duration) -> i64 {
+    d.secs / SECS_PER_MINUTE
+}
+
+pub fn Duration.get_seconds(d: Duration) -> i64 {
+    d.secs
+}
+
+pub fn Duration.get_milliseconds(d: Duration) -> i64 {
+    d.secs * 1000 + (d.nanos / 1000000).to_i64()
+}
+
+// --- Duration formatting (`string(duration)`) ---
+
+pub fn format_duration(d: Duration) -> str {
+    let neg: bool = d.secs < 0 || d.nanos < 0
+    let abs_secs: u64 = d.secs.unsigned_abs()
+    let abs_nanos: u64 = d.nanos.to_i64().unsigned_abs()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    if neg {
+        out.push_byte('-')
+    }
+    out.push_u64(abs_secs)
+    if abs_nanos > 0 {
+        out.push_byte('.')
+        push_trimmed_nanos(mut out, abs_nanos)
+    }
+    out.push_byte('s')
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "0s",
+    }
+}
+
+priv fn push_trimmed_nanos(mut out: std.bytes.Bytes, nanos: u64) {
+    let buf: [u8; 9] = [48u8; 9]
+    let v: u64 = nanos
+    let i: u64 = 9
+    while i > 0 {
+        i = i - 1
+        buf[i] = (48u64 + (v % 10u64)).to_u8()
+        v = v / 10u64
+    }
+    let end: u64 = 9
+    while end > 0 && buf[end - 1] == 48u8 {
+        end = end - 1
+    }
+    let k: u64 = 0
+    while k < end {
+        out.push_byte(buf[k])
+        k = k + 1
+    }
+}
+
+// --- Duration parsing (`duration("1h30m")`) ---
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Exact parser for CEL duration strings (`Sign? (Number Unit)+`, or `"0"` / `"-0"`).
+/// Uses exact base-10^9 decimal arithmetic with zero float rounding loss.
+pub fn parse_duration(input: str) -> Duration fails { ExecError } {
+    let b: [u8] = input
+    let n: u64 = b.len
+    if n == 0 {
+        fail ExecError.function_error("duration", "empty duration string")
+    }
+    let pos: u64 = 0
+    let overall_neg: bool = false
+    if b[0] == '-' {
+        overall_neg = true
+        pos = 1
+    }
+    if pos < n && (n - pos) == 1 && b[pos] == '0' {
+        return Duration.zero()
+    }
+    if pos >= n {
+        fail ExecError.function_error("duration", "invalid duration string")
+    }
+
+    let total: Duration = Duration.zero()
+    let components: u64 = 0
+    while pos < n {
+        let comp_start: u64 = pos
+        let comp_neg: bool = false
+        if pos < n && (b[pos] == '-' || b[pos] == '+') {
+            comp_neg = b[pos] == '-'
+            pos = pos + 1
+        }
+        let mag_start: u64 = pos
+        let int_digits: u64 = 0
+        while pos < n && is_ascii_digit(b[pos]) {
+            pos = pos + 1
+            int_digits = int_digits + 1
+        }
+        let frac_start: u64 = pos
+        let frac_digits: u64 = 0
+        if pos < n && b[pos] == '.' {
+            pos = pos + 1
+            frac_start = pos
+            while pos < n && is_ascii_digit(b[pos]) {
+                pos = pos + 1
+                frac_digits = frac_digits + 1
+            }
+        }
+        let mant_end: u64 = pos
+        if int_digits == 0 && frac_digits == 0 {
+            fail ExecError.function_error("duration", "invalid number in duration")
+        }
+        let exp_val: i64 = 0
+        let exp_overflow: bool = false
+        let exp_neg: bool = false
+        if pos < n && (b[pos] == 'e' || b[pos] == 'E') {
+            pos = pos + 1
+            if pos < n && (b[pos] == '-' || b[pos] == '+') {
+                exp_neg = b[pos] == '-'
+                pos = pos + 1
+            }
+            let exp_digits: u64 = 0
+            while pos < n && is_ascii_digit(b[pos]) {
+                let d: i64 = (b[pos] - '0').to_i64()
+                if !exp_overflow {
+                    let next_e: Option<i64> = try {
+                        .Some(exp_val.checked_mul(10)?.checked_add(d)?)
+                    } catch {
+                        std.Overflow { .. } => .None,
+                    }
+                    match next_e {
+                        .Some(v) => { exp_val = v },
+                        .None => { exp_overflow = true },
+                    }
+                }
+                pos = pos + 1
+                exp_digits = exp_digits + 1
+            }
+            if exp_digits == 0 {
+                fail ExecError.function_error("duration", "missing exponent digits in duration")
+            }
+            if exp_neg && !exp_overflow {
+                exp_val = -exp_val
+            }
+        }
+
+        // Parse unit: ns | us | µs | ms | h | m | s
+        let factor: u64 = 0
+        let power: i64 = 0
+        if pos + 2 <= n && b[pos] == 'n' && b[pos + 1] == 's' {
+            factor = 1
+            power = 0
+            pos = pos + 2
+        } else if pos + 2 <= n && b[pos] == 'u' && b[pos + 1] == 's' {
+            factor = 1
+            power = 3
+            pos = pos + 2
+        } else if pos + 3 <= n && b[pos] == 0xC2u8 && b[pos + 1] == 0xB5u8 && b[pos + 2] == 's' {
+            factor = 1
+            power = 3
+            pos = pos + 3
+        } else if pos + 2 <= n && b[pos] == 'm' && b[pos + 1] == 's' {
+            factor = 1
+            power = 6
+            pos = pos + 2
+        } else if pos < n && b[pos] == 's' {
+            factor = 1
+            power = 9
+            pos = pos + 1
+        } else if pos < n && b[pos] == 'm' {
+            factor = 6
+            power = 10
+            pos = pos + 1
+        } else if pos < n && b[pos] == 'h' {
+            factor = 36
+            power = 11
+            pos = pos + 1
+        } else {
+            let _ = comp_start
+            fail ExecError.function_error("duration", "invalid unit in duration")
+        }
+
+        let comp: Duration = component_to_duration(
+            b,
+            mag_start,
+            int_digits,
+            frac_start,
+            frac_digits,
+            mant_end,
+            exp_val,
+            exp_overflow,
+            exp_neg,
+            factor,
+            power,
+            comp_neg,
+        )?
+        total = try {
+            total.add(comp)?
+        } catch {
+            ExecError.Overflow { .. } => fail ExecError.function_error("duration", "range error parsing duration"),
+            e => fail e,
+        }
+        components = components + 1
+    }
+    if components == 0 {
+        fail ExecError.function_error("duration", "invalid duration string")
+    }
+    if overall_neg {
+        Duration { secs: -total.secs, nanos: -total.nanos }
+    } else {
+        total
+    }
+}
+
+priv fn component_to_duration(
+    b: [u8],
+    mag_start: u64,
+    int_digits: u64,
+    frac_start: u64,
+    frac_digits: u64,
+    _mant_end: u64,
+    exp_val: i64,
+    exp_overflow: bool,
+    exp_neg: bool,
+    factor: u64,
+    power: i64,
+    neg: bool,
+) -> Duration fails { ExecError } {
+    let digits: Vec<u8> = Vec.with_capacity(int_digits + frac_digits + 2)
+    let all_zero: bool = true
+    for i in 0..int_digits {
+        let d: u8 = b[mag_start + i] - '0'
+        if d != 0u8 { all_zero = false }
+        digits.push(d)
+    }
+    for i in 0..frac_digits {
+        let d: u8 = b[frac_start + i] - '0'
+        if d != 0u8 { all_zero = false }
+        digits.push(d)
+    }
+    if all_zero {
+        return Duration.zero()
+    }
+    if exp_overflow {
+        if exp_neg {
+            return Duration.zero()
+        }
+        fail ExecError.function_error("duration", "range error parsing duration")
+    }
+
+    // Multiply decimal digits by `factor` (1, 6, or 36).
+    let carry: u64 = 0
+    let idx: u64 = digits.len()
+    while idx > 0 {
+        idx = idx - 1
+        let prod: u64 = digits[idx].to_u64() * factor + carry
+        digits[idx] = (prod % 10u64).to_u8()
+        carry = prod / 10u64
+    }
+    if carry > 0 {
+        let prefix: Vec<u8> = []
+        let c: u64 = carry
+        while c > 0 {
+            prefix.push((c % 10u64).to_u8())
+            c = c / 10u64
+        }
+        // Reverse prefix + append existing digits
+        let combined: Vec<u8> = Vec.with_capacity(prefix.len() + digits.len())
+        let p: u64 = prefix.len()
+        while p > 0 {
+            p = p - 1
+            combined.push(prefix[p])
+        }
+        for d in digits {
+            combined.push(d)
+        }
+        digits = move combined
+    }
+
+    // Total nanoseconds = digits * 10^(exp_val + power - frac_digits)
+    let shift: i64 = exp_val.saturating_add(power).saturating_sub(frac_digits.to_i64())
+    let whole_i: i64 = digits.len().to_i64().saturating_add(shift)
+    if whole_i <= 0 {
+        return Duration.zero()
+    }
+    let whole: u64 = whole_i.to_u64()
+
+    // Accumulate exact `(secs: u64, nanos: u64)` in base 10^9.
+    let secs: u64 = 0
+    let nanos: u64 = 0
+    let max_secs_u: u64 = MAX_DURATION_SECS.to_u64()
+    let step: u64 = 0
+    while step < whole {
+        let dig: u64 = if step < digits.len() { digits[step].to_u64() } else { 0u64 }
+        let n_next: u64 = nanos * 10u64 + dig
+        let c_sec: u64 = n_next / 1000000000u64
+        nanos = n_next % 1000000000u64
+        secs = try {
+            secs.checked_mul(10u64)?.checked_add(c_sec)?
+        } catch {
+            std.Overflow { .. } => fail ExecError.function_error("duration", "range error parsing duration"),
+        }
+        if secs > max_secs_u {
+            fail ExecError.function_error("duration", "range error parsing duration")
+        }
+        step = step + 1
+    }
+
+    let s_i: i64 = secs.to_i64()
+    let n_i: i32 = nanos.to_i32()
+    if neg {
+        Duration { secs: -s_i, nanos: -n_i }
+    } else {
+        Duration { secs: s_i, nanos: n_i }
+    }
+}
+
+// --- Timestamp parsing (RFC 3339 across 0001..9999) ---
+
+priv fn parse_fixed_digits(b: [u8], pos: u64, count: u64) -> Option<u64> {
+    if pos + count > b.len {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..count {
+        let c: u8 = b[pos + i]
+        if !is_ascii_digit(c) {
+            return .None
+        }
+        acc = acc * 10u64 + (c - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+/// Parses an RFC 3339 timestamp string into a CEL `Timestamp` across `[0001-01-01T00:00:00Z, 9999-12-31T23:59:59.999999999Z]`.
+pub fn parse_timestamp(input: str) -> Timestamp fails { ExecError } {
+    let b: [u8] = input
+    let n: u64 = b.len
+    if n < 20 {
+        fail ExecError.function_error("timestamp", "input is too short for RFC 3339 timestamp")
+    }
+    let .Some(year_u) = parse_fixed_digits(b, 0, 4) else {
+        fail ExecError.function_error("timestamp", "invalid year in timestamp")
+    }
+    if b[4] != '-' { fail ExecError.function_error("timestamp", "expected '-' after year") }
+    let .Some(month_u) = parse_fixed_digits(b, 5, 2) else {
+        fail ExecError.function_error("timestamp", "invalid month in timestamp")
+    }
+    if b[7] != '-' { fail ExecError.function_error("timestamp", "expected '-' after month") }
+    let .Some(day_u) = parse_fixed_digits(b, 8, 2) else {
+        fail ExecError.function_error("timestamp", "invalid day in timestamp")
+    }
+    let sep: u8 = b[10]
+    if sep != 'T' && sep != 't' && sep != ' ' {
+        fail ExecError.function_error("timestamp", "expected 'T' separator in timestamp")
+    }
+    let .Some(hour_u) = parse_fixed_digits(b, 11, 2) else {
+        fail ExecError.function_error("timestamp", "invalid hour in timestamp")
+    }
+    if b[13] != ':' { fail ExecError.function_error("timestamp", "expected ':' after hour") }
+    let .Some(min_u) = parse_fixed_digits(b, 14, 2) else {
+        fail ExecError.function_error("timestamp", "invalid minute in timestamp")
+    }
+    if b[16] != ':' { fail ExecError.function_error("timestamp", "expected ':' after minute") }
+    let .Some(sec_u) = parse_fixed_digits(b, 17, 2) else {
+        fail ExecError.function_error("timestamp", "invalid second in timestamp")
+    }
+
+    if month_u < 1 || month_u > 12 {
+        fail ExecError.function_error("timestamp", "input is out of range")
+    }
+    let year_i: i32 = year_u.to_i32()
+    let month_m: std.time.Month = std.time.Month(month_u.to_u8())
+    let max_day: u64 = std.time.days_in_month(year_i, month_m).to_u64()
+    if day_u < 1 || day_u > max_day {
+        fail ExecError.function_error("timestamp", "input is out of range")
+    }
+    if hour_u > 23 || min_u > 59 || sec_u > 60 {
+        fail ExecError.function_error("timestamp", "input is out of range")
+    }
+    if sec_u == 60 && (hour_u != 23 || min_u != 59) {
+        fail ExecError.function_error("timestamp", "input is out of range")
+    }
+
+    let pos: u64 = 19
+    let nanos: u64 = 0
+    if pos < n && b[pos] == '.' {
+        pos = pos + 1
+        let fdigits: u64 = 0
+        let scale: u64 = 100000000u64
+        while pos < n && is_ascii_digit(b[pos]) {
+            if fdigits < 9 {
+                nanos = nanos + (b[pos] - '0').to_u64() * scale
+                scale = scale / 10u64
+            }
+            fdigits = fdigits + 1
+            pos = pos + 1
+        }
+        if fdigits == 0 {
+            fail ExecError.function_error("timestamp", "expected fractional digits after '.'")
+        }
+    }
+
+    if pos >= n {
+        fail ExecError.function_error("timestamp", "missing timezone offset in timestamp")
+    }
+    let offset_secs: i64 = 0
+    if (b[pos] == 'Z' || b[pos] == 'z') && pos + 1 == n {
+        offset_secs = 0
+    } else if (b[pos] == '+' || b[pos] == '-') && pos + 6 == n && b[pos + 3] == ':' {
+        let sign: i64 = if b[pos] == '-' { -1 } else { 1 }
+        let .Some(oh) = parse_fixed_digits(b, pos + 1, 2) else {
+            fail ExecError.function_error("timestamp", "invalid offset hour in timestamp")
+        }
+        let .Some(om) = parse_fixed_digits(b, pos + 4, 2) else {
+            fail ExecError.function_error("timestamp", "invalid offset minute in timestamp")
+        }
+        if oh > 23 || om > 59 {
+            fail ExecError.function_error("timestamp", "timezone offset out of range")
+        }
+        offset_secs = sign * (oh.to_i64() * SECS_PER_HOUR + om.to_i64() * SECS_PER_MINUTE)
+    } else {
+        fail ExecError.function_error("timestamp", "invalid timezone suffix in timestamp")
+    }
+
+    let date: std.time.Date = std.time.Date {
+        year: year_i,
+        month: month_m,
+        day: std.time.Day(day_u.to_u8()),
+    }
+    let days: i64 = std.time.days_from_civil(date)
+    let secs: i64 = days * SECS_PER_DAY
+        + hour_u.to_i64() * SECS_PER_HOUR
+        + min_u.to_i64() * SECS_PER_MINUTE
+        + sec_u.to_i64()
+        - offset_secs
+    if secs < MIN_TIMESTAMP_SECS || secs > MAX_TIMESTAMP_SECS {
+        fail ExecError.function_error("timestamp", "range error parsing timestamp")
+    }
+    Timestamp { secs, nanos: nanos.to_i32() }
+}
+
+// --- Timestamp formatting (`string(timestamp)`) ---
+
+priv fn push_2digits(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48u64 + (v / 10u64) % 10u64).to_u8())
+    out.push_byte((48u64 + v % 10u64).to_u8())
+}
+
+priv fn push_4digits(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48u64 + (v / 1000u64) % 10u64).to_u8())
+    out.push_byte((48u64 + (v / 100u64) % 10u64).to_u8())
+    out.push_byte((48u64 + (v / 10u64) % 10u64).to_u8())
+    out.push_byte((48u64 + v % 10u64).to_u8())
+}
+
+/// Formats `t` as canonical RFC 3339 UTC with trimmed fractional nanoseconds (`Z`).
+pub fn format_timestamp(t: Timestamp) -> str {
+    let days: i64 = std.i64.div_floor(t.secs, SECS_PER_DAY)
+    let rem: i64 = std.i64.rem_floor(t.secs, SECS_PER_DAY)
+    let d: std.time.Date = std.time.civil_from_days(days)
+    let hour: u64 = (rem / SECS_PER_HOUR).to_u64()
+    let minute: u64 = ((rem % SECS_PER_HOUR) / SECS_PER_MINUTE).to_u64()
+    let second: u64 = (rem % SECS_PER_MINUTE).to_u64()
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    push_4digits(mut out, d.year.to_u64())
+    out.push_byte('-')
+    push_2digits(mut out, d.month.to_u64())
+    out.push_byte('-')
+    push_2digits(mut out, d.day.to_u64())
+    out.push_byte('T')
+    push_2digits(mut out, hour)
+    out.push_byte(':')
+    push_2digits(mut out, minute)
+    out.push_byte(':')
+    push_2digits(mut out, second)
+    if t.nanos > 0 {
+        out.push_byte('.')
+        push_trimmed_nanos(mut out, t.nanos.to_u64())
+    }
+    out.push_byte('Z')
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "1970-01-01T00:00:00Z",
+    }
+}
+
+// --- Timezone resolution & civil field extraction ---
+
+priv fn weekday_sun0(w: std.time.Weekday) -> i64 {
+    match w {
+        .Sun => 0,
+        .Mon => 1,
+        .Tue => 2,
+        .Wed => 3,
+        .Thu => 4,
+        .Fri => 5,
+        .Sat => 6,
+    }
+}
+
+/// Day-of-month of the `nth` (1-based) Sunday in `year`-`month`.
+priv fn nth_sunday(year: i32, month: u8, nth: u8) -> u8 {
+    let first: std.time.Date = std.time.Date {
+        year,
+        month: std.time.Month(month),
+        day: std.time.Day(1u8),
+    }
+    let w: i64 = weekday_sun0(std.time.weekday(first))
+    let first_sun: i64 = 1 + ((7 - w) % 7)
+    (first_sun + (nth.to_i64() - 1) * 7).to_u8()
+}
+
+/// Day-of-month of the last Sunday in `year`-`month`.
+priv fn last_sunday(year: i32, month: u8) -> u8 {
+    let dim: u8 = std.time.days_in_month(year, std.time.Month(month))
+    let last: std.time.Date = std.time.Date {
+        year,
+        month: std.time.Month(month),
+        day: std.time.Day(dim),
+    }
+    let w: i64 = weekday_sun0(std.time.weekday(last))
+    (dim.to_i64() - w).to_u8()
+}
+
+/// US DST rule (since 2007): 2nd Sunday of March 02:00 standard -> 1st Sunday of November 02:00 DST.
+priv fn us_dst_offset(utc_secs: i64, std_offset_hours: i64) -> i64 {
+    let days: i64 = std.i64.div_floor(utc_secs, SECS_PER_DAY)
+    let d: std.time.Date = std.time.civil_from_days(days)
+    let y: i32 = d.year
+    let start_day: u8 = nth_sunday(y, 3u8, 2u8)
+    let end_day: u8 = nth_sunday(y, 11u8, 1u8)
+    let start_utc: i64 = std.time.days_from_civil(std.time.Date { year: y, month: std.time.Month(3u8), day: std.time.Day(start_day) }) * SECS_PER_DAY
+        + (2 - std_offset_hours) * SECS_PER_HOUR
+    let end_utc: i64 = std.time.days_from_civil(std.time.Date { year: y, month: std.time.Month(11u8), day: std.time.Day(end_day) }) * SECS_PER_DAY
+        + (2 - (std_offset_hours + 1)) * SECS_PER_HOUR
+    if utc_secs >= start_utc && utc_secs < end_utc {
+        (std_offset_hours + 1) * SECS_PER_HOUR
+    } else {
+        std_offset_hours * SECS_PER_HOUR
+    }
+}
+
+/// EU/UK DST rule: last Sunday of March 01:00 UTC -> last Sunday of October 01:00 UTC.
+priv fn eu_dst_offset(utc_secs: i64, std_offset_hours: i64) -> i64 {
+    let days: i64 = std.i64.div_floor(utc_secs, SECS_PER_DAY)
+    let d: std.time.Date = std.time.civil_from_days(days)
+    let y: i32 = d.year
+    let start_day: u8 = last_sunday(y, 3u8)
+    let end_day: u8 = last_sunday(y, 10u8)
+    let start_utc: i64 = std.time.days_from_civil(std.time.Date { year: y, month: std.time.Month(3u8), day: std.time.Day(start_day) }) * SECS_PER_DAY + SECS_PER_HOUR
+    let end_utc: i64 = std.time.days_from_civil(std.time.Date { year: y, month: std.time.Month(10u8), day: std.time.Day(end_day) }) * SECS_PER_DAY + SECS_PER_HOUR
+    if utc_secs >= start_utc && utc_secs < end_utc {
+        (std_offset_hours + 1) * SECS_PER_HOUR
+    } else {
+        std_offset_hours * SECS_PER_HOUR
+    }
+}
+
+/// Resolves a CEL timezone argument (`[+-]?HH:MM` fixed offset, or UTC/IANA name) to an offset in seconds.
+pub fn resolve_timezone_offset(utc_secs: i64, tz: str) -> i64 fails { ExecError } {
+    if tz == "" || tz == "UTC" || tz == "GMT" || tz == "Etc/UTC" || tz == "Etc/GMT" || tz == "Z" {
+        return 0
+    }
+    // Check for `:` -> fixed offset `[+-]?HH:MM`
+    if tz.contains(":") {
+        let colon_idx: u64 = try {
+            tz.find(":")?
+        } catch {
+            NotFound { .. } => fail ExecError.function_error("timezone", "invalid timezone offset"),
+        }
+        let h_str: view str = tz[0..colon_idx]
+        let m_str: view str = tz[colon_idx + 1..tz.len()]
+        let hr: i64 = try {
+            std.num.parse_i64(h_str.to_owned())?
+        } catch {
+            std.Malformed { .. } => fail ExecError.function_error("timezone", "invalid digit found in string"),
+            std.Overflow { .. } => fail ExecError.function_error("timezone", "timezone offset hours out of range"),
+        }
+        let min: i64 = try {
+            std.num.parse_i64(m_str.to_owned())?
+        } catch {
+            std.Malformed { .. } => fail ExecError.function_error("timezone", "invalid digit found in string"),
+            std.Overflow { .. } => fail ExecError.function_error("timezone", "timezone offset minutes out of range"),
+        }
+        if hr < -23 || hr > 23 {
+            fail ExecError.function_error("timezone", "timezone offset hours out of range [-23, 23]: $tz")
+        }
+        if min < 0 || min > 59 || m_str.starts_with("-") || m_str.starts_with("+") {
+            fail ExecError.function_error("timezone", "timezone offset minutes out of range [0, 59]: $tz")
+        }
+        let total_min: i64 = if h_str.starts_with("-") {
+            hr * 60 - min
+        } else {
+            hr * 60 + min
+        }
+        return total_min * SECS_PER_MINUTE
+    }
+
+    // Standard IANA timezone table (pure, no OS/FS dependency; Wasm-compatible).
+    if tz == "America/Los_Angeles" || tz == "US/Pacific" {
+        return us_dst_offset(utc_secs, -8)
+    }
+    if tz == "America/Denver" || tz == "US/Mountain" {
+        return us_dst_offset(utc_secs, -7)
+    }
+    if tz == "America/Chicago" || tz == "US/Central" {
+        return us_dst_offset(utc_secs, -6)
+    }
+    if tz == "America/New_York" || tz == "US/Eastern" {
+        return us_dst_offset(utc_secs, -5)
+    }
+    if tz == "America/Anchorage" {
+        return us_dst_offset(utc_secs, -9)
+    }
+    if tz == "Pacific/Honolulu" {
+        return -10 * SECS_PER_HOUR
+    }
+    if tz == "America/Phoenix" {
+        return -7 * SECS_PER_HOUR
+    }
+    if tz == "America/Sao_Paulo" || tz == "America/Argentina/Buenos_Aires" {
+        return -3 * SECS_PER_HOUR
+    }
+    if tz == "Europe/London" {
+        return eu_dst_offset(utc_secs, 0)
+    }
+    if tz == "Europe/Paris" || tz == "Europe/Berlin" || tz == "Europe/Madrid"
+        || tz == "Europe/Rome" || tz == "Europe/Amsterdam" || tz == "Europe/Zurich"
+    {
+        return eu_dst_offset(utc_secs, 1)
+    }
+    if tz == "Europe/Athens" || tz == "Europe/Helsinki" {
+        return eu_dst_offset(utc_secs, 2)
+    }
+    if tz == "Europe/Moscow" || tz == "Europe/Istanbul" {
+        return 3 * SECS_PER_HOUR
+    }
+    if tz == "Asia/Dubai" {
+        return 4 * SECS_PER_HOUR
+    }
+    if tz == "Asia/Kolkata" || tz == "Asia/Calcutta" {
+        return 5 * SECS_PER_HOUR + 30 * SECS_PER_MINUTE
+    }
+    if tz == "Asia/Bangkok" || tz == "Asia/Jakarta" {
+        return 7 * SECS_PER_HOUR
+    }
+    if tz == "Asia/Shanghai" || tz == "Asia/Singapore" || tz == "Asia/Hong_Kong" || tz == "Asia/Taipei" {
+        return 8 * SECS_PER_HOUR
+    }
+    if tz == "Asia/Tokyo" || tz == "Asia/Seoul" {
+        return 9 * SECS_PER_HOUR
+    }
+    if tz == "Australia/Sydney" || tz == "Australia/Melbourne" {
+        return 10 * SECS_PER_HOUR
+    }
+    if tz == "Pacific/Auckland" {
+        return 12 * SECS_PER_HOUR
+    }
+
+    fail ExecError.function_error("timezone", "unknown time zone $tz")
+}
+
+/// Civil breakdown of a `Timestamp` in a resolved timezone offset.
+priv struct CivilParts {
+    priv year: i64,
+    priv month0: i64,
+    priv day1: i64,
+    priv day0: i64,
+    priv day_of_year0: i64,
+    priv day_of_week: i64,
+    priv hour: i64,
+    priv minute: i64,
+    priv second: i64,
+    priv millis: i64,
+}
+
+priv fn timestamp_parts(t: Timestamp, offset_secs: i64) -> CivilParts {
+    let local_secs: i64 = t.secs + offset_secs
+    let days: i64 = std.i64.div_floor(local_secs, SECS_PER_DAY)
+    let rem: i64 = std.i64.rem_floor(local_secs, SECS_PER_DAY)
+    let d: std.time.Date = std.time.civil_from_days(days)
+    let jan1_days: i64 = std.time.days_from_civil(std.time.Date {
+        year: d.year,
+        month: std.time.Month(1u8),
+        day: std.time.Day(1u8),
+    })
+    CivilParts {
+        year: d.year.to_i64(),
+        month0: d.month.to_i64() - 1,
+        day1: d.day.to_i64(),
+        day0: d.day.to_i64() - 1,
+        day_of_year0: days - jan1_days,
+        day_of_week: weekday_sun0(std.time.weekday(d)),
+        hour: rem / SECS_PER_HOUR,
+        minute: (rem % SECS_PER_HOUR) / SECS_PER_MINUTE,
+        second: rem % SECS_PER_MINUTE,
+        millis: (t.nanos / 1000000).to_i64(),
+    }
+}
+
+pub fn Timestamp.get_full_year(t: Timestamp, tz: Option<str>) -> i64 fails { ExecError } {
+    let off: i64 = match tz { .Some(z) => resolve_timezone_offset(t.secs, z)?, .None => 0 }
+    timestamp_parts(t, off).year
+}
+
+pub fn Timestamp.get_month(t: Timestamp, tz: Option<str>) -> i64 fails { ExecError } {
+    let off: i64 = match tz { .Some(z) => resolve_timezone_offset(t.secs, z)?, .None => 0 }
+    timestamp_parts(t, off).month0
+}
+
+pub fn Timestamp.get_date(t: Timestamp, tz: Option<str>) -> i64 fails { ExecError } {
+    let off: i64 = match tz { .Some(z) => resolve_timezone_offset(t.secs, z)?, .None => 0 }
+    timestamp_parts(t, off).day1
+}
+
+pub fn Timestamp.get_day_of_month(t: Timestamp, tz: Option<str>) -> i64 fails { ExecError } {
+    let off: i64 = match tz { .Some(z) => resolve_timezone_offset(t.secs, z)?, .None => 0 }
+    timestamp_parts(t, off).day0
+}
+
+pub fn Timestamp.get_day_of_year(t: Timestamp, tz: Option<str>) -> i64 fails { ExecError } {
+    let off: i64 = match tz { .Some(z) => resolve_timezone_offset(t.secs, z)?, .None => 0 }
+    timestamp_parts(t, off).day_of_year0
+}
+
+pub fn Timestamp.get_day_of_week(t: Timestamp, tz: Option<str>) -> i64 fails { ExecError } {
+    let off: i64 = match tz { .Some(z) => resolve_timezone_offset(t.secs, z)?, .None => 0 }
+    timestamp_parts(t, off).day_of_week
+}
+
+pub fn Timestamp.get_hours(t: Timestamp, tz: Option<str>) -> i64 fails { ExecError } {
+    let off: i64 = match tz { .Some(z) => resolve_timezone_offset(t.secs, z)?, .None => 0 }
+    timestamp_parts(t, off).hour
+}
+
+pub fn Timestamp.get_minutes(t: Timestamp, tz: Option<str>) -> i64 fails { ExecError } {
+    let off: i64 = match tz { .Some(z) => resolve_timezone_offset(t.secs, z)?, .None => 0 }
+    timestamp_parts(t, off).minute
+}
+
+pub fn Timestamp.get_seconds(t: Timestamp, tz: Option<str>) -> i64 fails { ExecError } {
+    let off: i64 = match tz { .Some(z) => resolve_timezone_offset(t.secs, z)?, .None => 0 }
+    timestamp_parts(t, off).second
+}
+
+pub fn Timestamp.get_milliseconds(t: Timestamp, tz: Option<str>) -> i64 fails { ExecError } {
+    let off: i64 = match tz { .Some(z) => resolve_timezone_offset(t.secs, z)?, .None => 0 }
+    timestamp_parts(t, off).millis
+}

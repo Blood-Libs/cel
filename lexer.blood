@@ -1,0 +1,760 @@
+/// Complete CEL lexer and string/bytes literal unescaper following cel-spec and `cel-rust`.
+namespace cel
+
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Error,
+    End,
+    Whitespace,
+    Comment,
+
+    // Keywords
+    Null,
+    False,
+    True,
+    In,
+    ReservedWord,
+
+    // Literals
+    Int,
+    Uint,
+    Float,
+    String,
+    Bytes,
+
+    // Identifiers
+    Ident,
+
+    // Delimiters
+    LeftBracket,
+    RightBracket,
+    LeftBrace,
+    RightBrace,
+    LeftParen,
+    RightParen,
+
+    // Operators
+    Dot,
+    Comma,
+    Minus,
+    Plus,
+    Star,
+    Slash,
+    Percent,
+    Question,
+    Colon,
+    Bang,
+    Equal,
+    EqualEqual,
+    BangEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    AndAnd,
+    OrOr,
+}
+
+pub fn TokenKind.as_str(k: TokenKind) -> str {
+    match k {
+        .Error => "error",
+        .End => "<EOF>",
+        .Whitespace => "whitespace",
+        .Comment => "comment",
+        .Null => "null",
+        .False => "false",
+        .True => "true",
+        .In => "in",
+        .ReservedWord => "reserved_word",
+        .Int => "int",
+        .Uint => "uint",
+        .Float => "float",
+        .String => "string",
+        .Bytes => "bytes",
+        .Ident => "ident",
+        .LeftBracket => "[",
+        .RightBracket => "]",
+        .LeftBrace => "{",
+        .RightBrace => "}",
+        .LeftParen => "(",
+        .RightParen => ")",
+        .Dot => ".",
+        .Comma => ",",
+        .Minus => "-",
+        .Plus => "+",
+        .Star => "*",
+        .Slash => "/",
+        .Percent => "%",
+        .Question => "?",
+        .Colon => ":",
+        .Bang => "!",
+        .Equal => "=",
+        .EqualEqual => "==",
+        .BangEqual => "!=",
+        .Less => "<",
+        .LessEqual => "<=",
+        .Greater => ">",
+        .GreaterEqual => ">=",
+        .AndAnd => "&&",
+        .OrOr => "||",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: TokenKind,
+    pub start: u64,
+    pub end: u64,
+}
+
+pub fn Token.empty() -> Token {
+    Token { kind: TokenKind.Error, start: 0, end: 0 }
+}
+
+@derive(Eq, Show)
+pub struct LexerState {
+    pub pos: u64,
+    pub err_msg: Option<str>,
+}
+
+pub struct Lexer {
+    priv source: str,
+    priv length: u64,
+    priv pos: u64,
+    priv err_msg: Option<str>,
+}
+
+pub fn Lexer.new(source: str) -> Lexer {
+    let sb: [u8] = source
+    Lexer {
+        source: source.clone(),
+        length: sb.len,
+        pos: 0,
+        err_msg: .None,
+    }
+}
+
+pub fn Lexer.save(l: Lexer) -> LexerState {
+    LexerState {
+        pos: l.pos,
+        err_msg: l.err_msg.clone(),
+    }
+}
+
+pub fn Lexer.restore(mut l: Lexer, move st: LexerState) {
+    l.pos = st.pos
+    l.err_msg = move st.err_msg
+}
+
+pub fn Lexer.error_message(l: Lexer) -> Option<str> {
+    l.err_msg.clone()
+}
+
+pub fn Lexer.slice_text(l: Lexer, tok: Token) -> str {
+    if tok.start <= l.length && tok.end <= l.length && tok.start <= tok.end {
+        l.source[tok.start..tok.end].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_ident_trailing(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_'
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10u8).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn classify_word(word: view str) -> TokenKind {
+    if word == "false" { return TokenKind.False }
+    if word == "true" { return TokenKind.True }
+    if word == "null" { return TokenKind.Null }
+    if word == "in" { return TokenKind.In }
+    if is_reserved_word(word) { return TokenKind.ReservedWord }
+    TokenKind.Ident
+}
+
+pub fn is_reserved_word(word: view str) -> bool {
+    word == "as" || word == "break" || word == "const" || word == "continue"
+        || word == "else" || word == "for" || word == "function" || word == "if"
+        || word == "import" || word == "let" || word == "loop" || word == "package"
+        || word == "namespace" || word == "return" || word == "var" || word == "void"
+        || word == "while"
+}
+
+priv fn Lexer.byte_at(l: Lexer, idx: u64) -> u8 {
+    let b: [u8] = l.source
+    b[idx]
+}
+
+priv fn Lexer.set_error(mut l: Lexer, start: u64, end: u64, msg: str) -> Token {
+    l.err_msg = .Some(msg.clone())
+    Token { kind: TokenKind.Error, start, end }
+}
+
+priv fn Lexer.consume_byte(mut l: Lexer, target: u8) -> bool {
+    if l.pos < l.length && l.byte_at(l.pos) == target {
+        l.pos = l.pos + 1
+        true
+    } else {
+        false
+    }
+}
+
+priv fn Lexer.consume_ignore_case(mut l: Lexer, lower: u8) -> bool {
+    if l.pos < l.length {
+        let c: u8 = l.byte_at(l.pos)
+        if c == lower || (c >= 'A' && c <= 'Z' && (c + 32u8) == lower) {
+            l.pos = l.pos + 1
+            return true
+        }
+    }
+    false
+}
+
+priv fn Lexer.consume_digits(mut l: Lexer) -> bool {
+    let advanced: bool = false
+    while l.pos < l.length {
+        let c: u8 = l.byte_at(l.pos)
+        if c < '0' || c > '9' { break }
+        l.pos = l.pos + 1
+        advanced = true
+    }
+    advanced
+}
+
+priv fn Lexer.consume_hex_digits(mut l: Lexer) -> bool {
+    let advanced: bool = false
+    while l.pos < l.length {
+        if !is_hex_digit(l.byte_at(l.pos)) { break }
+        l.pos = l.pos + 1
+        advanced = true
+    }
+    advanced
+}
+
+priv fn Lexer.consume_until_after(mut l: Lexer, quote: u8, is_raw: bool) -> bool {
+    let pos: u64 = l.pos
+    let escaped: bool = false
+    while pos < l.length {
+        let c: u8 = l.byte_at(pos)
+        if c == '\n' || c == '\r' {
+            l.pos = pos
+            return false
+        }
+        if !is_raw && c == '\\' {
+            escaped = !escaped
+        } else {
+            if c == quote && !escaped {
+                l.pos = pos + 1
+                return true
+            }
+            escaped = false
+        }
+        pos = pos + 1
+    }
+    l.pos = l.length
+    false
+}
+
+priv fn Lexer.consume_until_after_triple(mut l: Lexer, quote: u8, is_raw: bool) -> bool {
+    let pos: u64 = l.pos
+    let escaped: bool = false
+    while pos < l.length {
+        let c: u8 = l.byte_at(pos)
+        if !is_raw && c == '\\' {
+            escaped = !escaped
+        } else {
+            if !escaped && pos + 3 <= l.length
+                && l.byte_at(pos) == quote
+                && l.byte_at(pos + 1) == quote
+                && l.byte_at(pos + 2) == quote
+            {
+                l.pos = pos + 3
+                return true
+            }
+            escaped = false
+        }
+        pos = pos + 1
+    }
+    l.pos = l.length
+    false
+}
+
+priv fn Lexer.consume_string(mut l: Lexer, start: u64, quote: u8, is_bytes: bool, is_raw: bool) -> Token {
+    l.pos = l.pos + 1
+    let kind: TokenKind = if is_bytes { TokenKind.Bytes } else { TokenKind.String }
+    let err_txt: str = if is_bytes { "unterminated bytes literal" } else { "unterminated string literal" }
+    if l.pos + 2 <= l.length && l.byte_at(l.pos) == quote && l.byte_at(l.pos + 1) == quote {
+        l.pos = l.pos + 2
+        if !l.consume_until_after_triple(quote, is_raw) {
+            return l.set_error(start, l.pos, err_txt)
+        }
+        return Token { kind, start, end: l.pos }
+    }
+    if !l.consume_until_after(quote, is_raw) {
+        return l.set_error(start, l.pos, err_txt)
+    }
+    Token { kind, start, end: l.pos }
+}
+
+priv fn Lexer.try_prefixed_string(mut l: Lexer) -> Option<Token> {
+    let start: u64 = l.pos
+    let c: u8 = l.byte_at(l.pos)
+    let is_bytes: bool = c == 'b' || c == 'B'
+    let is_raw: bool = c == 'r' || c == 'R'
+    let lookahead: u64 = 1
+    if l.pos + 1 < l.length {
+        let c2: u8 = l.byte_at(l.pos + 1)
+        if (is_bytes && (c2 == 'r' || c2 == 'R')) || (!is_bytes && is_raw && (c2 == 'b' || c2 == 'B')) {
+            is_bytes = true
+            is_raw = true
+            lookahead = 2
+        }
+    }
+    if l.pos + lookahead < l.length {
+        let q: u8 = l.byte_at(l.pos + lookahead)
+        if q == '"' || q == '\'' {
+            l.pos = l.pos + lookahead
+            return .Some(l.consume_string(start, q, is_bytes, is_raw))
+        }
+    }
+    .None
+}
+
+priv fn Lexer.consume_number(mut l: Lexer) -> Token {
+    let start: u64 = l.pos
+    let c: u8 = l.byte_at(l.pos)
+    let is_float: bool = false
+    if c == '.' {
+        is_float = true
+        l.pos = l.pos + 1
+        if !l.consume_digits() {
+            return l.set_error(start, l.pos, "floating point literal missing digits after '.'")
+        }
+    } else {
+        l.pos = l.pos + 1
+        if c == '0' && l.consume_ignore_case('x') {
+            if !l.consume_hex_digits() {
+                return l.set_error(start, l.pos, "integral literal missing digits after '0x'")
+            }
+            let kind: TokenKind = if l.consume_ignore_case('u') { TokenKind.Uint } else { TokenKind.Int }
+            return Token { kind, start, end: l.pos }
+        }
+        let _ = l.consume_digits()
+        if l.pos + 1 < l.length && l.byte_at(l.pos) == '.' {
+            let next_c: u8 = l.byte_at(l.pos + 1)
+            if next_c >= '0' && next_c <= '9' {
+                is_float = true
+                l.pos = l.pos + 1
+                let _ = l.consume_digits()
+            }
+        }
+    }
+    if l.consume_ignore_case('e') {
+        is_float = true
+        if l.pos < l.length && (l.byte_at(l.pos) == '+' || l.byte_at(l.pos) == '-') {
+            l.pos = l.pos + 1
+        }
+        if !l.consume_digits() {
+            return l.set_error(start, l.pos, "floating point literal missing digits after exponent")
+        }
+    }
+    let kind: TokenKind = if is_float {
+        TokenKind.Float
+    } else if l.consume_ignore_case('u') {
+        TokenKind.Uint
+    } else {
+        TokenKind.Int
+    }
+    Token { kind, start, end: l.pos }
+}
+
+priv fn Lexer.consume_ident(mut l: Lexer) -> Token {
+    let start: u64 = l.pos
+    while l.pos < l.length {
+        if !is_ident_trailing(l.byte_at(l.pos)) { break }
+        l.pos = l.pos + 1
+    }
+    let end: u64 = l.pos
+    let word: view str = l.source[start..end]
+    Token { kind: classify_word(word), start, end }
+}
+
+/// Produce the next token (including whitespace and comments).
+pub fn Lexer.next(mut l: Lexer) -> Token {
+    let start: u64 = l.pos
+    if l.pos >= l.length {
+        return Token { kind: TokenKind.End, start, end: start }
+    }
+    let c: u8 = l.byte_at(l.pos)
+    if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0x0Cu8 {
+        while l.pos < l.length {
+            let w: u8 = l.byte_at(l.pos)
+            if w == ' ' || w == '\t' || w == '\r' || w == '\n' || w == 0x0Cu8 {
+                l.pos = l.pos + 1
+            } else {
+                break
+            }
+        }
+        return Token { kind: TokenKind.Whitespace, start, end: l.pos }
+    }
+    if c == '.' {
+        if l.pos + 1 < l.length {
+            let nxt: u8 = l.byte_at(l.pos + 1)
+            if nxt >= '0' && nxt <= '9' {
+                return l.consume_number()
+            }
+        }
+        l.pos = l.pos + 1
+        return Token { kind: TokenKind.Dot, start, end: l.pos }
+    }
+    if c == ',' { l.pos = l.pos + 1; return Token { kind: TokenKind.Comma, start, end: l.pos } }
+    if c == '?' { l.pos = l.pos + 1; return Token { kind: TokenKind.Question, start, end: l.pos } }
+    if c == ':' { l.pos = l.pos + 1; return Token { kind: TokenKind.Colon, start, end: l.pos } }
+    if c == '(' { l.pos = l.pos + 1; return Token { kind: TokenKind.LeftParen, start, end: l.pos } }
+    if c == ')' { l.pos = l.pos + 1; return Token { kind: TokenKind.RightParen, start, end: l.pos } }
+    if c == '[' { l.pos = l.pos + 1; return Token { kind: TokenKind.LeftBracket, start, end: l.pos } }
+    if c == ']' { l.pos = l.pos + 1; return Token { kind: TokenKind.RightBracket, start, end: l.pos } }
+    if c == '{' { l.pos = l.pos + 1; return Token { kind: TokenKind.LeftBrace, start, end: l.pos } }
+    if c == '}' { l.pos = l.pos + 1; return Token { kind: TokenKind.RightBrace, start, end: l.pos } }
+    if c == '+' { l.pos = l.pos + 1; return Token { kind: TokenKind.Plus, start, end: l.pos } }
+    if c == '-' { l.pos = l.pos + 1; return Token { kind: TokenKind.Minus, start, end: l.pos } }
+    if c == '*' { l.pos = l.pos + 1; return Token { kind: TokenKind.Star, start, end: l.pos } }
+    if c == '%' { l.pos = l.pos + 1; return Token { kind: TokenKind.Percent, start, end: l.pos } }
+    if c == '!' {
+        l.pos = l.pos + 1
+        if l.consume_byte('=') {
+            return Token { kind: TokenKind.BangEqual, start, end: l.pos }
+        }
+        return Token { kind: TokenKind.Bang, start, end: l.pos }
+    }
+    if c == '=' {
+        l.pos = l.pos + 1
+        if l.consume_byte('=') {
+            return Token { kind: TokenKind.EqualEqual, start, end: l.pos }
+        }
+        return Token { kind: TokenKind.Equal, start, end: l.pos }
+    }
+    if c == '<' {
+        l.pos = l.pos + 1
+        if l.consume_byte('=') {
+            return Token { kind: TokenKind.LessEqual, start, end: l.pos }
+        }
+        return Token { kind: TokenKind.Less, start, end: l.pos }
+    }
+    if c == '>' {
+        l.pos = l.pos + 1
+        if l.consume_byte('=') {
+            return Token { kind: TokenKind.GreaterEqual, start, end: l.pos }
+        }
+        return Token { kind: TokenKind.Greater, start, end: l.pos }
+    }
+    if c == '/' {
+        l.pos = l.pos + 1
+        if l.consume_byte('/') {
+            while l.pos < l.length {
+                let ch: u8 = l.byte_at(l.pos)
+                l.pos = l.pos + 1
+                if ch == '\n' { break }
+            }
+            return Token { kind: TokenKind.Comment, start, end: l.pos }
+        }
+        return Token { kind: TokenKind.Slash, start, end: l.pos }
+    }
+    if c == '&' {
+        l.pos = l.pos + 1
+        if l.consume_byte('&') {
+            return Token { kind: TokenKind.AndAnd, start, end: l.pos }
+        }
+        return l.set_error(start, l.pos, "unexpected single '&', expected '&&'")
+    }
+    if c == '|' {
+        l.pos = l.pos + 1
+        if l.consume_byte('|') {
+            return Token { kind: TokenKind.OrOr, start, end: l.pos }
+        }
+        return l.set_error(start, l.pos, "unexpected single '|', expected '||'")
+    }
+    if c == '`' {
+        l.pos = l.pos + 1
+        if !l.consume_until_after('`', true) {
+            return l.set_error(start, l.pos, "unterminated quoted identifier")
+        }
+        return Token { kind: TokenKind.Ident, start, end: l.pos }
+    }
+    if c == '\'' || c == '"' {
+        return l.consume_string(start, c, false, false)
+    }
+    if c == 'r' || c == 'R' || c == 'b' || c == 'B' {
+        if l.try_prefixed_string() is .Some(tok) {
+            return tok
+        }
+        return l.consume_ident()
+    }
+    if c >= '0' && c <= '9' {
+        return l.consume_number()
+    }
+    if c == '_' || is_ascii_alpha(c) {
+        return l.consume_ident()
+    }
+    l.pos = l.pos + 1
+    l.set_error(start, l.pos, "unexpected character")
+}
+
+// --- CEL string and bytes literal unescaping ---
+
+priv struct UnescapeError {
+    priv message: str,
+}
+
+priv fn normalize_newlines(raw: str) -> str {
+    let b: [u8] = raw
+    let has_cr: bool = for i in 0..b.len {
+        if b[i] == '\r' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_cr {
+        return raw.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == '\r' {
+            out.push_byte('\n')
+            if i + 1 < b.len && b[i + 1] == '\n' {
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+        } else {
+            out.push_byte(b[i])
+            i = i + 1
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => raw.clone(),
+    }
+}
+
+priv fn push_unicode_scalar(mut out: std.bytes.Bytes, cp: u32) fails { UnescapeError } {
+    if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        fail UnescapeError { message: "invalid unicode code point" }
+    }
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn unescape_raw_bytes(text: str, is_bytes: bool) -> Vec<u8> fails { UnescapeError } {
+    let norm: str = normalize_newlines(text)
+    let b: [u8] = norm
+    let start: u64 = 0
+    let end: u64 = b.len
+    if end < 2 {
+        fail UnescapeError { message: "unable to unescape literal" }
+    }
+    let is_raw: bool = false
+    if is_bytes {
+        // Strip leading b/B and optional r/R in either order.
+        let c0: u8 = b[0]
+        if c0 == 'b' || c0 == 'B' {
+            start = 1
+            if start < end && (b[start] == 'r' || b[start] == 'R') {
+                is_raw = true
+                start = 2
+            }
+        } else if c0 == 'r' || c0 == 'R' {
+            is_raw = true
+            start = 1
+            if start < end && (b[start] == 'b' || b[start] == 'B') {
+                start = 2
+            }
+        }
+    } else {
+        if b[0] == 'r' || b[0] == 'R' {
+            is_raw = true
+            start = 1
+        }
+    }
+    if end - start < 2 {
+        fail UnescapeError { message: "unable to unescape literal" }
+    }
+    let quote: u8 = b[start]
+    if (quote != '"' && quote != '\'') || b[end - 1] != quote {
+        fail UnescapeError { message: "unable to unescape literal" }
+    }
+    if end - start >= 6
+        && b[start + 1] == quote
+        && b[start + 2] == quote
+        && b[end - 2] == quote
+        && b[end - 3] == quote
+    {
+        start = start + 3
+        end = end - 3
+    } else {
+        start = start + 1
+        end = end - 1
+    }
+
+    if is_raw {
+        let out: Vec<u8> = Vec.with_capacity(end - start)
+        for i in start..end {
+            out.push(b[i])
+        }
+        return out
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        let c: u8 = b[i]
+        if c != '\\' {
+            out.push_byte(c)
+            i = i + 1
+            continue
+        }
+        i = i + 1
+        if i >= end {
+            fail UnescapeError { message: "unable to unescape literal, trailing '\\'" }
+        }
+        let esc: u8 = b[i]
+        i = i + 1
+        if esc == 'a' { out.push_byte(0x07u8) }
+        else if esc == 'b' { out.push_byte(0x08u8) }
+        else if esc == 'f' { out.push_byte(0x0Cu8) }
+        else if esc == 'n' { out.push_byte('\n') }
+        else if esc == 'r' { out.push_byte('\r') }
+        else if esc == 't' { out.push_byte('\t') }
+        else if esc == 'v' { out.push_byte(0x0Bu8) }
+        else if esc == '\\' { out.push_byte('\\') }
+        else if esc == '\'' { out.push_byte('\'') }
+        else if esc == '"' { out.push_byte('"') }
+        else if esc == '`' { out.push_byte('`') }
+        else if esc == '?' { out.push_byte('?') }
+        else if esc == 'x' || esc == 'X' || esc == 'u' || esc == 'U' {
+            let count: u64 = if esc == 'x' || esc == 'X' {
+                2
+            } else if esc == 'u' {
+                if is_bytes { fail UnescapeError { message: "\\u escape not allowed in bytes literal" } }
+                4
+            } else {
+                if is_bytes { fail UnescapeError { message: "\\U escape not allowed in bytes literal" } }
+                8
+            }
+            if i + count > end {
+                fail UnescapeError { message: "incomplete escape sequence" }
+            }
+            let v: u32 = 0
+            for k in 0..count {
+                let .Some(d) = hex_val(b[i + k]) else {
+                    fail UnescapeError { message: "invalid hex digit in escape sequence" }
+                }
+                v = (v << 4u32) | d
+            }
+            i = i + count
+            if is_bytes && (esc == 'x' || esc == 'X') {
+                out.push_byte(v.to_u8())
+            } else {
+                push_unicode_scalar(mut out, v)?
+            }
+        } else if esc >= '0' && esc <= '3' {
+            if i + 2 > end {
+                fail UnescapeError { message: "incomplete octal escape sequence" }
+            }
+            let d1: u8 = b[i]
+            let d2: u8 = b[i + 1]
+            if d1 < '0' || d1 > '7' || d2 < '0' || d2 > '7' {
+                fail UnescapeError { message: "invalid octal escape sequence" }
+            }
+            i = i + 2
+            let v: u32 = ((esc - '0').to_u32() * 64u32) + ((d1 - '0').to_u32() * 8u32) + (d2 - '0').to_u32()
+            if is_bytes {
+                out.push_byte(v.to_u8())
+            } else {
+                push_unicode_scalar(mut out, v)?
+            }
+        } else {
+            fail UnescapeError { message: "invalid escape sequence" }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Unescape a CEL string literal token into valid UTF-8.
+pub fn unescape_string_literal(raw: str) -> Result<str, str> {
+    let bytes: Vec<u8> = try {
+        unescape_raw_bytes(raw, false)?
+    } catch {
+        UnescapeError { message } => return .Err(message),
+    }
+    try {
+        .Ok(std.text.from_utf8_slice(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .Err("invalid UTF-8 in string literal"),
+    }
+}
+
+/// Unescape a CEL bytes literal token into raw bytes.
+pub fn unescape_bytes_literal(raw: str) -> Result<Vec<u8>, str> {
+    try {
+        .Ok(unescape_raw_bytes(raw, true)?)
+    } catch {
+        UnescapeError { message } => .Err(message),
+    }
+}
+
+/// Convert a byte offset in `source` into 1-based `(line, col)`.
+pub fn line_col_for_offset(source: str, offset: u64) -> (u64, u64) {
+    let b: [u8] = source
+    let limit: u64 = if offset < b.len { offset } else { b.len }
+    let line: u64 = 1
+    let col: u64 = 1
+    for i in 0..limit {
+        if b[i] == '\n' {
+            line = line + 1
+            col = 1
+        } else {
+            col = col + 1
+        }
+    }
+    (line, col)
+}

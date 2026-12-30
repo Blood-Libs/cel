@@ -1,0 +1,444 @@
+/// Tests for CEL macros, stdlib conversions/regex, timestamps/durations,
+/// custom `service CelExtensions`, execution limits, and real policy guardrails.
+namespace cel
+
+priv fn run_exec(src: str, ctx: Context) -> Result<Value, ExecError> fails { ParseErrors } {
+    let prog: Program = compile(src)?
+    try {
+        .Ok(prog.execute(ctx)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+test "standard macros has all exists exists_one map filter bind" {
+    // has() on map & nested map
+    let ctx: Context = Context.new()
+    let inner: CelMap = CelMap.new()
+    inner.insert_str("bar", Value.Int(1))
+    ctx.set_map("foo", move inner)
+    assert eval("has(foo.bar) && !has(foo.baz)", ctx)? == Value.Bool(true)
+    assert run_exec("has(1.foo)", Context.new())? is .Err(.NoSuchOverload { .. })
+
+    // all()
+    assert_eval_true("[0, 1, 2].all(x, x >= 0)")?
+    assert_eval_true("[0, 1, 2].all(x, x > 0) == false")?
+    assert_eval_true("[].all(x, false)")?
+    assert_eval_true("{0: 'a', 1: 'b', 2: 'c'}.all(k, k >= 0)")?
+
+    // exists()
+    assert_eval_true("[0, 1, 2].exists(x, x > 0)")?
+    assert_eval_true("[0, 1, 2].exists(x, x == 3) == false")?
+    assert_eval_true("[].exists(x, true) == false")?
+    assert_eval_true("{0: 0, 1: 1, 2: 2}.exists(k, k > 0)")?
+
+    // exists_one() and existsOne()
+    assert_eval_true("[0, 1, 2].exists_one(x, x == 0)")?
+    assert_eval_true("[0, 1, 2].exists_one(x, x > 0) == false")?
+    assert_eval_true("[0, 1, 2].existsOne(x, x == 2)")?
+    assert_eval_true("[].exists_one(x, true) == false")?
+    assert_eval_true("{6: 'six', 7: 'seven', 8: 'eight'}.exists_one(k, k % 5 == 2)")?
+
+    // map() 2-arg, 3-arg, nested with shadowing, map->list
+    assert_eval_true("[1, 2, 3].map(x, x * 2) == [2, 4, 6]")?
+    assert_eval_true("[1, 2, 3].map(y, y % 2 == 0, y + 1) == [3]")?
+    assert_eval_true("[[1, 2], [2, 3]].map(x, x.map(x, x * 2)) == [[2, 4], [4, 6]]")?
+    assert_eval_true("{'John': 'smart'}.map(key, key) == ['John']")?
+
+    // filter()
+    assert_eval_true("[1, 2, 3, 4].filter(x, x % 2 == 0) == [2, 4]")?
+
+    // cel.bind()
+    assert_eval_true("cel.bind(x, 21, x + x) == 42")?
+
+    // Absolute identifier skips comprehension variable scope
+    let ctx2: Context = Context.new()
+    ctx2.set_int("x", 99)
+    assert eval("[1, 2].map(x, x + .x) == [100, 101]", ctx2)? == Value.Bool(true)
+}
+
+test "comprehension deferred error absorption vs exists_one strictness" {
+    // all(): deferred error is absorbed by a later false element
+    assert_eval_true("[0, 1].all(x, 10 / x > 20) == false")?
+    assert_eval_true("[1, 0].all(x, 10 / x > 20) == false")?
+    assert run_exec("[0, 1].all(x, 10 / x > 0)", Context.new())? is .Err(.DivisionByZero)
+
+    // exists(): deferred error is absorbed by a later true element
+    assert_eval_true("[0, 1].exists(x, 10 / x > 0) == true")?
+    assert_eval_true("[1, 0].exists(x, 10 / x > 0) == true")?
+    assert run_exec("[0, 1].exists(x, 10 / x > 20)", Context.new())? is .Err(.DivisionByZero)
+
+    // exists_one() evaluates every element without short-circuiting
+    assert run_exec("[3, 2, 1, 0].exists_one(n, 12 / n > 1)", Context.new())? is .Err(.DivisionByZero)
+}
+
+test "stdlib size string methods and regex matches" {
+    assert_eval_true("size([1, 2, 3]) == 3 && [1, 2, 3].size() == 3")?
+    assert_eval_true("size({'a': 1, 'b': 2}) == 2 && {'a': 1, 'b': 2}.size() == 2")?
+    assert_eval_true("size('foo') == 3 && 'foobar'.size() == 6")?
+    assert_eval_true("size(b'foo') == 3 && b'foobar'.size() == 6")?
+    // Unicode code points vs UTF-8 bytes
+    assert_eval_true("size('πέντε') == 5 && 'πέντε'.size() == 5")?
+    assert_eval_true("size(bytes('πέντε')) == 10")?
+
+    assert_eval_true("'foobar'.contains('bar') && !'foobar'.contains('baz')")?
+    assert_eval_true("'foobar'.startsWith('foo') && !'foobar'.startsWith('bar')")?
+    assert_eval_true("'foobar'.endsWith('bar') && !'foobar'.endsWith('foo')")?
+
+    // Regex matches() (both receiver and global forms)
+    assert_eval_true("'foobar'.matches('^[a-zA-Z]*$')")?
+    assert_eval_true("matches('foobar', '^[a-zA-Z]*$')")?
+    assert_eval_true("!matches('foo1', '^[a-zA-Z]*$')")?
+    assert_eval_true("'user-42@example.com'.matches('[a-z]+-[0-9]+@')")?
+    assert_eval_true("{'1': 'abc', '2': 'def'}.all(k, k.matches('^[a-zA-Z]*$')) == false")?
+
+    assert run_exec("'foobar'.matches('(foo')", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("matches('foobar', '(foo')", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("'foobar'.contains(1)", Context.new())? is .Err(.NoSuchOverload { .. })
+    assert run_exec("size(1, 2)", Context.new())? is .Err(.NoSuchOverload { .. })
+}
+
+test "stdlib conversions and type reflection" {
+    // int()
+    assert_eval_true("int(42) == 42")?
+    assert_eval_true("int(9223372036854775807u) == 9223372036854775807")?
+    assert_eval_true("int(9223372036854774784.0) == 9223372036854774784")?
+    assert_eval_true("int(-9223372036854774784.0) == -9223372036854774784")?
+    assert_eval_true("int('-123') == -123")?
+    assert_eval_true("int(timestamp('2009-02-13T23:31:30Z')) == 1234567890")?
+    assert_eval_true("int(timestamp('1969-12-31T23:59:59.500Z')) == -1")?
+    assert run_exec("int(9223372036854775808u)", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("int(-9223372036854775808.0)", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("int(9223372036854775807.0)", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("int(double('NaN'))", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("int(double('infinity'))", Context.new())? is .Err(.FunctionError { .. })
+
+    // uint()
+    assert_eval_true("uint(0) == 0u && uint(9223372036854775807) == 9223372036854775807u")?
+    assert_eval_true("uint(0.0) == 0u && uint(18446744073709549568.0) == 18446744073709549568u")?
+    assert_eval_true("uint('42') == 42u")?
+    assert run_exec("uint(-1)", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("uint(-1.0)", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("uint(18446744073709551616.0)", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("uint(double('NaN'))", Context.new())? is .Err(.FunctionError { .. })
+
+    // double()
+    assert_eval_true("double(42) == 42.0 && double(42u) == 42.0 && double('-987.654') == -987.654")?
+    assert_eval_true("double('6.02214e23') > 6e23")?
+
+    // string() & bytes()
+    assert_eval_true("string('foo') == 'foo' && string(true) == 'true' && string(false) == 'false'")?
+    assert_eval_true("string(10) == '10' && string(10u) == '10' && string(10.5) == '10.5'")?
+    assert_eval_true("string(b'foo') == 'foo' && bytes('abc') == b'\\x61b\\x63'")?
+    assert run_exec("string(b'\\xff')", Context.new())? is .Err(.FunctionError { .. })
+
+    // bool()
+    assert_eval_true("bool(true) && !bool(false)")?
+    assert_eval_true("bool('1') && bool('t') && bool('true') && bool('TRUE') && bool('True')")?
+    assert_eval_true("!bool('0') && !bool('f') && !bool('false') && !bool('FALSE') && !bool('False')")?
+    assert run_exec("bool('TrUe')", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("bool('yes')", Context.new())? is .Err(.FunctionError { .. })
+
+    // type() and built-in type values
+    assert_eval_true("type(1) == int && type(1u) == uint && type(1.5) == double")?
+    assert_eval_true("type(true) == bool && type('hi') == string && type(b'hi') == bytes")?
+    assert_eval_true("type([1]) == list && type({}) == map && type(null) == null_type")?
+    assert_eval_true("type(int) == type && type(type(1)) == type")?
+    assert_eval_true("type(timestamp(0)) == google.protobuf.Timestamp")?
+    assert_eval_true("type(duration('1s')) == google.protobuf.Duration")?
+    assert_eval_true("dyn(1) == 1u")?
+}
+
+test "timestamps parsing arithmetic formatting and timezone extractors" {
+    assert_eval_true("timestamp('2023-05-29T00:00:00Z') > timestamp('2023-05-28T00:00:00Z')")?
+    assert_eval_true("timestamp('2023-05-29T00:00:00Z') - duration('24h') == timestamp('2023-05-28T00:00:00Z')")?
+    assert_eval_true("timestamp('2023-05-29T00:00:00Z') - timestamp('2023-05-28T00:00:00Z') == duration('24h')")?
+    assert_eval_true("timestamp('2023-05-28T00:00:00Z') + duration('24h') == timestamp('2023-05-29T00:00:00Z')")?
+    assert_eval_true("duration('1s') + timestamp(0) == timestamp(1)")?
+    assert_eval_true("timestamp(-62135596800) == timestamp('0001-01-01T00:00:00Z')")?
+    assert_eval_true("timestamp(253402300799) == timestamp('9999-12-31T23:59:59Z')")?
+    assert_eval_true("timestamp('9999-12-31T23:59:59Z') - timestamp('0001-01-01T00:00:00Z') == duration('315537897599s')")?
+    assert_eval_true("timestamp('0001-01-01T00:00:00Z') - timestamp('9999-12-31T23:59:59Z') == duration('-315537897599s')")?
+
+    // Formatting trims trailing zero fraction digits
+    assert_eval_true("string(timestamp('2023-05-29T00:00:00Z')) == '2023-05-29T00:00:00Z'")?
+    assert_eval_true("string(timestamp('2023-05-29T00:00:00.000Z')) == '2023-05-29T00:00:00Z'")?
+    assert_eval_true("string(timestamp('2023-05-29T00:00:00.500Z')) == '2023-05-29T00:00:00.5Z'")?
+    assert_eval_true("string(timestamp('2023-05-29T00:00:00.120Z')) == '2023-05-29T00:00:00.12Z'")?
+
+    // Extractors in UTC (including when parsed from non-UTC offset!)
+    assert_eval_true("timestamp('2023-05-28T00:00:00Z').getFullYear() == 2023")?
+    assert_eval_true("timestamp('2023-05-28T00:00:00Z').getMonth() == 4")?
+    assert_eval_true("timestamp('2023-05-28T00:00:00Z').getDayOfMonth() == 27")?
+    assert_eval_true("timestamp('2023-05-28T00:00:00Z').getDayOfYear() == 147")?
+    assert_eval_true("timestamp('2023-05-28T00:00:00Z').getDate() == 28")?
+    assert_eval_true("timestamp('2023-05-28T00:00:00Z').getDayOfWeek() == 0")?
+    assert_eval_true("timestamp('2023-05-28T02:00:00Z').getHours() == 2")?
+    assert_eval_true("timestamp('2023-05-28T00:05:00Z').getMinutes() == 5")?
+    assert_eval_true("timestamp('2023-05-28T00:00:06Z').getSeconds() == 6")?
+    assert_eval_true("timestamp('2023-05-28T00:00:42.123Z').getMilliseconds() == 123")?
+
+    // Reads UTC regardless of input offset
+    assert_eval_true("timestamp('2023-01-01T00:30:00+01:00').getFullYear() == 2022")?
+    assert_eval_true("timestamp('2023-01-01T00:30:00+01:00').getMonth() == 11")?
+    assert_eval_true("timestamp('2023-01-01T00:30:00+01:00').getDayOfYear() == 364")?
+    assert_eval_true("timestamp('2023-01-01T00:30:00+01:00').getDayOfMonth() == 30")?
+    assert_eval_true("timestamp('2023-01-01T00:30:00+01:00').getDate() == 31")?
+    assert_eval_true("timestamp('2023-01-01T00:30:00+01:00').getDayOfWeek() == 6")?
+    assert_eval_true("timestamp('2023-01-01T00:30:00+01:00').getHours() == 23")?
+    assert_eval_true("timestamp('2023-05-28T06:15:00+05:30').getMinutes() == 45")?
+
+    // Explicit timezone argument (fixed offset & IANA)
+    assert_eval_true("timestamp('2023-01-01T05:30:00Z').getFullYear('-08:00') == 2022")?
+    assert_eval_true("timestamp('2023-01-01T05:30:00Z').getMonth('America/Los_Angeles') == 11")?
+    assert_eval_true("timestamp('2023-01-01T05:30:00Z').getDayOfYear('-08:00') == 364")?
+    assert_eval_true("timestamp('2023-05-28T23:00:00Z').getDayOfMonth('+05:30') == 28")?
+    assert_eval_true("timestamp('2023-05-28T23:00:00Z').getDate('+05:30') == 29")?
+    assert_eval_true("timestamp('2023-05-28T23:00:00Z').getDayOfWeek('+05:30') == 1")?
+    assert_eval_true("timestamp('2023-05-28T23:00:00Z').getHours('05:30') == 4")?
+    assert_eval_true("timestamp('2023-05-28T23:00:00Z').getMinutes('Asia/Kolkata') == 30")?
+    assert_eval_true("timestamp('2023-05-28T00:00:06Z').getSeconds('-00:30') == 6")?
+    assert_eval_true("timestamp('2023-05-28T00:00:42.123Z').getMilliseconds('UTC') == 123")?
+
+    // Timestamp range & timezone errors
+    assert run_exec("timestamp('2023-05-28T00:00:00Z').getHours('Mars/Base')", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("timestamp('2023-05-28T00:00:00Z').getHours('24:00')", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("timestamp('2023-05-28T00:00:00Z').getHours('+01:60')", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("timestamp('2023-05-28T00:00:00Z').getHours('ab:00')", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("timestamp('2023-05-28T00:00:00Z').getHours(1)", Context.new())? is .Err(.NoSuchOverload { .. })
+    assert run_exec("timestamp('0000-01-01T00:00:00Z')", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("timestamp('0001-01-01T00:00:00+01:00')", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("timestamp('9999-12-31T23:59:59-01:00')", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("timestamp('9999-12-31T23:59:59Z') + duration('1s')", Context.new())? is .Err(.Overflow { .. })
+    assert run_exec("timestamp('0001-01-01T00:00:00Z') - duration('1s')", Context.new())? is .Err(.Overflow { .. })
+    assert run_exec("timestamp(-62135596801)", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("timestamp(253402300800)", Context.new())? is .Err(.FunctionError { .. })
+}
+
+test "durations exact parsing arithmetic formatting and range checks" {
+    assert_eval_true("duration('1s') == duration('1000ms')")?
+    assert_eval_true("duration('1m') == duration('60s')")?
+    assert_eval_true("duration('1h') == duration('60m')")?
+    assert_eval_true("duration('1h') - duration('1m') == duration('59m')")?
+    assert_eval_true("duration('1h') + duration('1m') == duration('1h1m')")?
+    assert_eval_true("duration('2h30m45s').getHours() == 2")?
+    assert_eval_true("duration('2h30m45s').getMinutes() == 150")?
+    assert_eval_true("duration('2h30m45s').getSeconds() == 9045")?
+    assert_eval_true("duration('1s500ms').getMilliseconds() == 1500")?
+    assert_eval_true("duration('25h').getHours() == 25")?
+    assert_eval_true("duration('90m').getMinutes() == 90")?
+    assert_eval_true("duration(duration('13s')).getSeconds() == 13")?
+    assert_eval_true("string(duration('1h30m')) == '5400s'")?
+    assert_eval_true("string(duration('-500ms')) == '-0.5s'")?
+    assert_eval_true("string(duration('0')) == '0s'")?
+    assert_eval_true("string(duration('-0')) == '0s'")?
+
+    // Exact decimal-to-nanos (no f64 precision drift)
+    assert_eval_true("duration('4.02us') == duration('4020ns')")?
+    assert_eval_true("duration('8738239041.3us') == duration('8738239041300ns')")?
+    assert_eval_true("duration('1e3s') == duration('1000s')")?
+    assert_eval_true("duration('1E-3s') == duration('1ms')")?
+    assert_eval_true("duration('1h-30m') == duration('30m')")?
+    assert_eval_true("duration('1e-400s') == duration('0s')")?
+
+    // Duration range bounds & overflow
+    assert run_exec("duration('315576000001s')", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("duration('-315576000001s')", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("duration('315576000000s1000000000ns')", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("duration('200000000000s') + duration('200000000000s')", Context.new())? is .Err(.Overflow { .. })
+    assert run_exec("duration('-200000000000s') - duration('200000000000s')", Context.new())? is .Err(.Overflow { .. })
+    assert run_exec("duration('315576000000s999999999ns') + duration('1ns')", Context.new())? is .Err(.Overflow { .. })
+    assert run_exec("duration('-315576000000s999999999ns') - duration('1ns')", Context.new())? is .Err(.Overflow { .. })
+}
+
+// --- Custom `service CelExtensions` layer without closures ---
+
+priv layer CustomExt: CelExtensions {
+    fn call_global(name: str, args: [Value]) -> ExtOutcome fails { ExecError } {
+        if name == "add" && args.len == 2 {
+            match (args[0], args[1]) {
+                (.Int(a), .Int(b)) => return ExtOutcome.Handled(Value.Int(a + b)),
+                _ => fail ExecError.function_error("add", "expected two ints"),
+            }
+        }
+        if name == "math.clamp" && args.len == 3 {
+            match (args[0], args[1], args[2]) {
+                (.Int(v), .Int(lo), .Int(hi)) => {
+                    let clamped: i64 = if v < lo { lo } else if v > hi { hi } else { v }
+                    return ExtOutcome.Handled(Value.Int(clamped))
+                },
+                _ => fail ExecError.function_error("math.clamp", "expected three ints"),
+            }
+        }
+        ExtOutcome.NotFound
+    }
+
+    fn call_member(target: Value, name: str, args: [Value]) -> ExtOutcome fails { ExecError } {
+        if name == "shout" && args.len == 0 {
+            if target is .String(s) {
+                return ExtOutcome.Handled(Value.String("${s}!!!"))
+            }
+        }
+        ExtOutcome.NotFound
+    }
+}
+
+test "custom extensions via service CelExtensions and program reuse" {
+    let prog: Program = compile("add(x, math.clamp(y, 0, 10)) == 15 && tag.shout() == 'ok!!!'")?
+
+    let ctx1: Context = Context.new()
+    ctx1.set_int("x", 5)
+    ctx1.set_int("y", 99)
+    ctx1.set_string("tag", "ok")
+
+    let ctx2: Context = Context.new()
+    ctx2.set_int("x", 10)
+    ctx2.set_int("y", 5)
+    ctx2.set_string("tag", "ok")
+
+    provide { CustomExt } {
+        assert prog.execute_with_extensions(ctx1)? == Value.Bool(true)
+        assert prog.execute_with_extensions(ctx2)? == Value.Bool(true)
+    }
+
+    // Without CustomExt layer, `add` is undeclared
+    let res: Result<Value, ExecError> = try {
+        .Ok(prog.execute(ctx1)?)
+    } catch {
+        e => .Err(e),
+    }
+    assert res is .Err(.UndeclaredReference { .. })
+}
+
+test "fatal budgets cannot be absorbed by logical operators" {
+    // Iteration budget exceeded is FATAL — `|| true` must NOT absorb it!
+    let ctx_iter: Context = Context.new()
+    ctx_iter.set_limits(EvalLimits { max_steps: 100000, max_iterations: 3, max_depth: 64 })
+    let r_iter: Result<Value, ExecError> = run_exec("[1, 2, 3, 4, 5].all(x, x > 0) || true", ctx_iter)?
+    assert r_iter is .Err(.IterationBudgetExceeded { limit: 3 })
+
+    // Step budget exceeded is FATAL — `&& false` must NOT absorb it!
+    let ctx_step: Context = Context.new()
+    ctx_step.set_limits(EvalLimits { max_steps: 4, max_iterations: 1000, max_depth: 64 })
+    let r_step: Result<Value, ExecError> = run_exec("(1 + 2 + 3 + 4 + 5 == 15) && false", ctx_step)?
+    assert r_step is .Err(.StepBudgetExceeded { limit: 4 })
+
+    // Depth budget exceeded is FATAL
+    let ctx_depth: Context = Context.new()
+    ctx_depth.set_limits(EvalLimits { max_steps: 100000, max_iterations: 1000, max_depth: 3 })
+    let r_depth: Result<Value, ExecError> = run_exec("((((1 + 2) + 3) + 4)) || true", ctx_depth)?
+    assert r_depth is .Err(.DepthExceeded { limit: 3 })
+}
+
+test "real world rbac and guardrail policy evaluation" {
+    let policy_src: str = "auth.claims.email_verified && request.time - resource.created_at < duration('24h') && resource.path.startsWith('/groups/' + auth.claims.group) && resource.tags.all(t, t.matches('^[a-z0-9-]+$')) && ('admin' in auth.roles || request.method == 'GET')"
+    let policy: Program = compile(policy_src)?
+
+    // Build request/auth/resource context
+    let claims: CelMap = CelMap.new()
+    claims.insert_str("email_verified", Value.Bool(true))
+    claims.insert_str("group", Value.String("eng"))
+
+    let auth: CelMap = CelMap.new()
+    auth.insert_str("claims", Value.Map(move claims))
+    auth.insert_str("roles", Value.List([Value.String("viewer"), Value.String("admin")]))
+
+    let request: CelMap = CelMap.new()
+    request.insert_str("time", Value.Timestamp(parse_timestamp("2026-12-29T18:00:00Z")?))
+    request.insert_str("method", Value.String("DELETE"))
+
+    let resource: CelStruct = CelStruct.new("acme.Resource")
+    resource.set_field("created_at", Value.Timestamp(parse_timestamp("2026-12-29T06:00:00Z")?))
+    resource.set_field("path", Value.String("/groups/eng/secrets"))
+    resource.set_field("tags", Value.List([Value.String("prod-v2"), Value.String("tier-1")]))
+
+    let ctx_allow: Context = Context.new()
+    ctx_allow.set_map("auth", move auth)
+    ctx_allow.set_map("request", move request)
+    ctx_allow.set_struct("resource", move resource)
+
+    assert policy.execute(ctx_allow)? == Value.Bool(true)
+
+    // Expired window (> 24h) denies access with same compiled Program
+    let req_late: CelMap = CelMap.new()
+    req_late.insert_str("time", Value.Timestamp(parse_timestamp("2026-12-31T18:00:00Z")?))
+    req_late.insert_str("method", Value.String("DELETE"))
+    ctx_allow.set_map("request", move req_late)
+    assert policy.execute(ctx_allow)? == Value.Bool(false)
+}
+
+test "context container resolution duplicate keys toggle has errors and program metadata" {
+    // Container namespace fallback: a.b.x -> a.x -> x, while .x skips container
+    let ctx: Context = Context.new()
+    ctx.set_container("a.b")
+    ctx.set_int("a.b.x", 100)
+    ctx.set_int("a.y", 20)
+    ctx.set_int("z", 3)
+    ctx.set_int("x", 1)
+    assert eval("x + y + z + .x", ctx)? == Value.Int(124)
+
+    // Duplicate map keys can be toggled off for compatibility
+    let ctx_dup: Context = Context.new()
+    ctx_dup.set_error_on_duplicate_map_keys(false)
+    assert eval("{'a': 1, 'a': 2}['a']", ctx_dup)? == Value.Int(2)
+
+    // Custom SipHash seed context
+    let seeded: Context = Context.with_seed(std.crypto.SipKey.from_bytes([
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    ]))
+    seeded.set_string("env", "prod")
+    assert eval("env == 'prod'", seeded)? == Value.Bool(true)
+
+    // Program metadata & eval_with_extensions one-shot helper
+    let p: Program = compile("add(20, 22)")?
+    assert p.source() == "add(20, 22)"
+    assert p.expression().id > 0
+    provide { CustomExt } {
+        assert eval_with_extensions("add(20, 22)", Context.new())? == Value.Int(42)
+    }
+
+    // has() on missing intermediate key propagates NoSuchKey; missing leaf returns false
+    let ctx_has: Context = Context.new()
+    let outer: CelMap = CelMap.new()
+    outer.insert_str("present", Value.Int(1))
+    ctx_has.set_map("foo", move outer)
+    assert eval("has(foo.present) && !has(foo.missing)", ctx_has)? == Value.Bool(true)
+    assert run_exec("has(foo.missing.bar)", ctx_has)? is .Err(.NoSuchKey { .. })
+    assert run_exec("has(undeclared.bar)", ctx_has)? is .Err(.UndeclaredReference { .. })
+}
+
+test "nested comprehensions empty maps negative durations dst and cel spec boundaries" {
+    // Empty map comprehensions and nested cross-product comprehensions
+    assert_eval_true("{}.all(k, false) == true")?
+    assert_eval_true("{}.exists(k, true) == false")?
+    assert_eval_true("{}.map(k, k) == []")?
+    assert_eval_true("{}.filter(k, true) == []")?
+    assert_eval_true("[1, 2].all(x, [10, 20].exists(y, x + y == 21)) == false")?
+    assert_eval_true("[1, 2].all(x, [10, 20].exists(y, x + y > 10))")?
+
+    // Negative duration extractors, sub-ns truncation, and micro sign
+    assert_eval_true("duration('-1h30m').getHours() == -1")?
+    assert_eval_true("duration('-1h30m').getMinutes() == -90")?
+    assert_eval_true("duration('-1h30m').getSeconds() == -5400")?
+    assert_eval_true("duration('-1s500ms').getMilliseconds() == -1500")?
+    assert_eval_true("duration('1.5ns') == duration('1ns')")?
+    assert_eval_true("duration('1µs') == duration('1000ns')")?
+
+    // Leap years & DST transitions (America/New_York EDT -4 vs EST -5)
+    assert_eval_true("timestamp('2024-02-29T12:00:00Z').getDate() == 29")?
+    assert_eval_true("timestamp('2000-02-29T12:00:00Z').getDate() == 29")?
+    assert run_exec("timestamp('2023-02-29T12:00:00Z')", Context.new())? is .Err(.FunctionError { .. })
+    assert run_exec("timestamp('1900-02-29T12:00:00Z')", Context.new())? is .Err(.FunctionError { .. })
+    assert_eval_true("timestamp('2024-07-01T12:00:00Z').getHours('America/New_York') == 8")?
+    assert_eval_true("timestamp('2024-01-15T12:00:00Z').getHours('America/New_York') == 7")?
+
+    // cel-spec conformance numeric & string conversion boundaries
+    assert_eval_true("!(dyn(9223372036854775807) < 9223372036854775808.0)")?
+    assert_eval_true("dyn(9223372036854775807) < 9223372036854777857.0")?
+    assert_eval_true("dyn(18446744073709551615u) < 18446744073709590000.0")?
+    assert_eval_true("int(double(36028797018963968)) == 36028797018963968")?
+    assert_eval_true("uint(double(36028797018963968u)) == 36028797018963968u")?
+    assert_eval_true("string(-4.5e-3) == '-0.0045'")?
+    assert_eval_true("string(b'\\303\\277') == 'ÿ'")?
+}

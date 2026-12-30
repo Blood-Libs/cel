@@ -1,0 +1,1022 @@
+/// CEL Pratt parser and standard macro expander (`has`, `all`, `exists`, `exists_one` / `existsOne`,
+/// `map`, `filter`, and `cel.bind`).
+namespace cel
+
+/// Parser configuration controlling recursion and expression size bounds.
+@derive(Copy, Eq, Show)
+pub struct ParserOptions {
+    pub max_recursion_depth: u64 = 96,
+    pub max_expression_nodes: u64 = 4096,
+    pub enable_ident_escape_syntax: bool = false,
+    pub enable_bindings_macro: bool = true,
+}
+
+pub fn ParserOptions.default() -> ParserOptions {
+    ParserOptions {}
+}
+
+priv struct Parser {
+    priv source: str,
+    priv lexer: Lexer,
+    priv curr_tok: Token,
+    priv peek_tok: Token,
+    priv next_id: u64,
+    priv depth: u64,
+    priv max_depth: u64,
+    priv max_nodes: u64,
+    priv depth_exceeded: bool,
+    priv enable_ident_escape: bool,
+    priv enable_bindings: bool,
+    priv errors: Vec<ParseError>,
+}
+
+/// Parse a CEL expression string with default options, expanding standard CEL macros.
+pub fn parse(source: str) -> Expr fails { ParseErrors } {
+    parse_with(source, ParserOptions.default())?
+}
+
+/// Parse a CEL expression string with explicit `ParserOptions`.
+pub fn parse_with(source: str, opts: ParserOptions) -> Expr fails { ParseErrors } {
+    let p: Parser = Parser {
+        source: source.clone(),
+        lexer: Lexer.new(source),
+        curr_tok: Token.empty(),
+        peek_tok: Token.empty(),
+        next_id: 1,
+        depth: 0,
+        max_depth: opts.max_recursion_depth,
+        max_nodes: opts.max_expression_nodes,
+        depth_exceeded: false,
+        enable_ident_escape: opts.enable_ident_escape_syntax,
+        enable_bindings: opts.enable_bindings_macro,
+        errors: [],
+    }
+    p.peek_tok = p.next_significant_token(true)
+    let expr: Expr = p.parse_expr()
+    if !p.depth_exceeded && p.peek_tok.kind != TokenKind.End && p.peek_tok.kind != TokenKind.Error {
+        let txt: str = p.token_text(p.peek_tok)
+        p.report_error(p.peek_tok, "syntax error: unexpected token '$txt', expected <EOF>")
+    }
+    if !p.errors.is_empty() {
+        fail ParseErrors { errors: move p.errors }
+    }
+    expr
+}
+
+priv fn Parser.alloc_id(mut p: Parser) -> u64 {
+    let id: u64 = p.next_id
+    p.next_id = p.next_id + 1
+    if id > p.max_nodes && !p.depth_exceeded {
+        p.depth_exceeded = true
+        p.report_error(p.curr_tok, "expression node count exceeds limit of ${p.max_nodes}")
+    }
+    id
+}
+
+priv fn Parser.mk_expr(mut p: Parser, move kind: ExprKind) -> Expr {
+    let id: u64 = p.alloc_id()
+    Expr { id, kind: move kind }
+}
+
+priv fn Parser.token_text(p: Parser, tok: Token) -> str {
+    p.lexer.slice_text(tok)
+}
+
+priv fn Parser.report_error(mut p: Parser, tok: Token, msg: str) {
+    if p.errors.len() >= 32 {
+        return
+    }
+    let (line, col): (u64, u64) = line_col_for_offset(p.source, tok.start)
+    p.errors.push(ParseError {
+        line,
+        col,
+        offset: tok.start,
+        message: msg.clone(),
+    })
+}
+
+priv fn Parser.next_significant_token(mut p: Parser, report: bool) -> Token {
+    loop {
+        let tok: Token = p.lexer.next()
+        if tok.kind == TokenKind.Whitespace || tok.kind == TokenKind.Comment {
+            continue
+        }
+        if tok.kind == TokenKind.Error && report {
+            let msg: str = p.lexer.error_message() ?? "token recognition error"
+            p.report_error(tok, msg)
+        }
+        return tok
+    }
+}
+
+priv fn Parser.next_token(mut p: Parser) -> Token {
+    p.curr_tok = p.peek_tok
+    if p.peek_tok.kind != TokenKind.End {
+        p.peek_tok = p.next_significant_token(true)
+    }
+    p.curr_tok
+}
+
+priv fn Parser.expect(mut p: Parser, kind: TokenKind, msg: str) -> bool {
+    if p.peek_tok.kind == kind {
+        let _ = p.next_token()
+        return true
+    }
+    if p.peek_tok.kind != TokenKind.Error {
+        let err_msg: str = if msg.is_empty() {
+            let got: str = if p.peek_tok.kind == TokenKind.End {
+                "<EOF>"
+            } else {
+                "'${p.token_text(p.peek_tok)}'"
+            }
+            "syntax error: unexpected $got, expected '${kind.as_str()}'"
+        } else {
+            msg.clone()
+        }
+        p.report_error(p.peek_tok, err_msg)
+    }
+    false
+}
+
+/// Look ahead without consuming to check whether `.a.b{` forms a struct creation expression.
+priv fn Parser.is_struct_creation_ahead(mut p: Parser) -> bool {
+    if p.peek_tok.kind == TokenKind.LeftBrace {
+        return true
+    }
+    if p.peek_tok.kind != TokenKind.Dot {
+        return false
+    }
+    let saved: LexerState = p.lexer.save()
+    let tok: Token = p.peek_tok
+    let result: bool = false
+    loop {
+        if tok.kind != TokenKind.Dot {
+            result = tok.kind == TokenKind.LeftBrace
+            break
+        }
+        tok = p.next_significant_token(false)
+        if tok.kind != TokenKind.Ident && tok.kind != TokenKind.ReservedWord {
+            result = false
+            break
+        }
+        if p.token_text(tok).starts_with("`") {
+            result = false
+            break
+        }
+        tok = p.next_significant_token(false)
+    }
+    p.lexer.restore(move saved)
+    result
+}
+
+priv fn binary_precedence(kind: TokenKind) -> u64 {
+    match kind {
+        .OrOr => 1,
+        .AndAnd => 2,
+        .Less => 3,
+        .LessEqual => 3,
+        .Greater => 3,
+        .GreaterEqual => 3,
+        .EqualEqual => 3,
+        .BangEqual => 3,
+        .In => 3,
+        .Plus => 4,
+        .Minus => 4,
+        .Star => 5,
+        .Slash => 5,
+        .Percent => 5,
+        _ => 0,
+    }
+}
+
+priv fn binary_op_name(kind: TokenKind) -> str {
+    match kind {
+        .OrOr => OP_LOGICAL_OR,
+        .AndAnd => OP_LOGICAL_AND,
+        .Less => OP_LESS,
+        .LessEqual => OP_LESS_EQUALS,
+        .Greater => OP_GREATER,
+        .GreaterEqual => OP_GREATER_EQUALS,
+        .EqualEqual => OP_EQUALS,
+        .BangEqual => OP_NOT_EQUALS,
+        .In => OP_IN,
+        .Plus => OP_ADD,
+        .Minus => OP_SUB,
+        .Star => OP_MUL,
+        .Slash => OP_DIV,
+        .Percent => OP_MOD,
+        _ => "",
+    }
+}
+
+priv fn Parser.parse_expr(mut p: Parser) -> Expr {
+    if p.depth_exceeded {
+        return p.mk_expr(ExprKind.Literal(Literal.Null))
+    }
+    if p.depth >= p.max_depth {
+        p.depth_exceeded = true
+        p.report_error(p.peek_tok, "expression recursion limit exceeded: ${p.max_depth}")
+        return p.mk_expr(ExprKind.Literal(Literal.Null))
+    }
+    p.depth = p.depth + 1
+    let res: Expr = p.parse_binary_and_ternary(0)
+    p.depth = p.depth - 1
+    res
+}
+
+priv fn Parser.parse_binary_and_ternary(mut p: Parser, min_prec: u64) -> Expr {
+    let lhs: Expr = p.parse_unary_or_member()
+    loop {
+        if p.depth_exceeded { break }
+        let kind: TokenKind = p.peek_tok.kind
+        if kind == TokenKind.Question && min_prec == 0 {
+            lhs = p.parse_ternary(move lhs)
+            continue
+        }
+        let prec: u64 = binary_precedence(kind)
+        if prec == 0 || prec < min_prec {
+            break
+        }
+        if kind == TokenKind.OrOr || kind == TokenKind.AndAnd {
+            lhs = p.parse_logical_chain(move lhs, kind, prec)
+            continue
+        }
+        let _ = p.next_token()
+        let op_name: str = binary_op_name(kind)
+        let rhs: Expr = p.parse_binary_and_ternary(prec + 1)
+        let args: Vec<Expr> = [move lhs, move rhs]
+        lhs = p.mk_expr(ExprKind.Call(CallExpr {
+            target: .None,
+            func_name: move op_name,
+            args: move args,
+        }))
+    }
+    lhs
+}
+
+priv fn Parser.parse_ternary(mut p: Parser, move cond: Expr) -> Expr {
+    let _ = p.next_token() // consume '?'
+    let true_branch: Expr = p.parse_binary_and_ternary(1)
+    if !p.expect(TokenKind.Colon, "expected ':' in conditional expression") {
+        return cond
+    }
+    let false_branch: Expr = p.parse_binary_and_ternary(0)
+    let args: Vec<Expr> = [move cond, move true_branch, move false_branch]
+    p.mk_expr(ExprKind.Call(CallExpr {
+        target: .None,
+        func_name: OP_CONDITIONAL,
+        args: move args,
+    }))
+}
+
+/// Builds a balanced binary tree for chains of `&&` or `||` so long chains
+/// never blow evaluation stack depth (matching `cel-go` and `cel-rust`).
+priv fn Parser.parse_logical_chain(mut p: Parser, move first: Expr, op_kind: TokenKind, prec: u64) -> Expr {
+    let terms: Vec<Expr> = [move first]
+    while p.peek_tok.kind == op_kind && !p.depth_exceeded {
+        let _ = p.next_token()
+        terms.push(p.parse_binary_and_ternary(prec + 1))
+    }
+    let op_name: str = binary_op_name(op_kind)
+    p.balance_logical(op_name, terms.view_of(), 0, terms.len())
+}
+
+priv fn Parser.balance_logical(mut p: Parser, op_name: str, terms: [Expr], lo: u64, hi: u64) -> Expr {
+    let count: u64 = hi - lo
+    if count <= 1 {
+        return terms[lo].clone()
+    }
+    let mid: u64 = lo + (count / 2)
+    let left: Expr = p.balance_logical(op_name, terms, lo, mid)
+    let right: Expr = p.balance_logical(op_name, terms, mid, hi)
+    let args: Vec<Expr> = [move left, move right]
+    p.mk_expr(ExprKind.Call(CallExpr {
+        target: .None,
+        func_name: op_name.clone(),
+        args: move args,
+    }))
+}
+
+priv fn Parser.parse_unary_or_member(mut p: Parser) -> Expr {
+    let kind: TokenKind = p.peek_tok.kind
+    if kind == TokenKind.Bang || kind == TokenKind.Minus {
+        p.parse_unary()
+    } else {
+        p.parse_member()
+    }
+}
+
+priv fn Parser.parse_unary(mut p: Parser) -> Expr {
+    let first: Token = p.next_token()
+    let op_kind: TokenKind = first.kind
+    let count: u64 = 1
+    while p.peek_tok.kind == op_kind {
+        let _ = p.next_token()
+        count = count + 1
+    }
+
+    // Fold a single unary '-' directly into a numeric literal so `-9223372036854775808`
+    // parses cleanly as `i64.MIN` without runtime negation overflow.
+    if op_kind == TokenKind.Minus && count == 1
+        && (p.peek_tok.kind == TokenKind.Int || p.peek_tok.kind == TokenKind.Float)
+    {
+        let lit: Expr = if p.peek_tok.kind == TokenKind.Int {
+            p.parse_negative_int_literal()
+        } else {
+            p.parse_negative_float_literal()
+        }
+        return p.parse_member_tail(move lit, false)
+    }
+
+    // Pairs of identical unary operators cancel (`!!x`, `--x`), matching cel-spec / cel-rust.
+    let apply_once: bool = (count % 2) == 1
+    let operand: Expr = if op_kind == TokenKind.Bang && p.peek_tok.kind == TokenKind.Minus {
+        let minus_tok: Token = p.next_token()
+        if p.peek_tok.kind == TokenKind.Int {
+            let lit: Expr = p.parse_negative_int_literal()
+            p.parse_member_tail(move lit, false)
+        } else if p.peek_tok.kind == TokenKind.Float {
+            let lit: Expr = p.parse_negative_float_literal()
+            p.parse_member_tail(move lit, false)
+        } else {
+            p.report_error(minus_tok, "unexpected '-' after '!'")
+            p.parse_member()
+        }
+    } else {
+        p.parse_member()
+    }
+
+    if !apply_once {
+        return operand
+    }
+    let fn_name: str = if op_kind == TokenKind.Minus { OP_NEGATE } else { OP_LOGICAL_NOT }
+    let args: Vec<Expr> = [move operand]
+    p.mk_expr(ExprKind.Call(CallExpr {
+        target: .None,
+        func_name: move fn_name,
+        args: move args,
+    }))
+}
+
+priv fn Parser.parse_member(mut p: Parser) -> Expr {
+    let (lhs, can_be_struct): (Expr, bool) = p.parse_primary()
+    p.parse_member_tail(move lhs, can_be_struct)
+}
+
+priv fn Parser.parse_member_tail(mut p: Parser, move init_lhs: Expr, init_can_struct: bool) -> Expr {
+    let lhs: Expr = move init_lhs
+    let can_struct: bool = init_can_struct
+    loop {
+        if p.depth_exceeded { break }
+        if p.peek_tok.kind == TokenKind.Dot {
+            let _ = p.next_token()
+            let field_tok: Token = p.next_token()
+            if field_tok.kind != TokenKind.Ident && field_tok.kind != TokenKind.ReservedWord {
+                if field_tok.kind != TokenKind.Error {
+                    p.report_error(field_tok, "expected identifier after '.'")
+                }
+                return lhs
+            }
+            let is_call: bool = p.peek_tok.kind == TokenKind.LeftParen
+            let (field_name, is_quoted): (str, bool) = p.normalize_ident(field_tok, !is_call)
+            if is_call {
+                let _ = p.next_token() // consume '('
+                let args: Vec<Expr> = p.parse_call_args()
+                lhs = p.build_receiver_call_or_macro(field_tok, move lhs, move field_name, move args)
+                can_struct = false
+            } else {
+                lhs = p.mk_expr(ExprKind.Select(SelectExpr {
+                    operand: Box.new(move lhs),
+                    field: move field_name,
+                    test_only: false,
+                }))
+                can_struct = can_struct && !is_quoted
+            }
+        } else if p.peek_tok.kind == TokenKind.LeftBracket {
+            let _ = p.next_token() // consume '['
+            let idx: Expr = p.parse_expr()
+            let _ = p.expect(TokenKind.RightBracket, "expected ']'")
+            let args: Vec<Expr> = [move lhs, move idx]
+            lhs = p.mk_expr(ExprKind.Call(CallExpr {
+                target: .None,
+                func_name: OP_INDEX,
+                args: move args,
+            }))
+            can_struct = false
+        } else if p.peek_tok.kind == TokenKind.LeftBrace && can_struct {
+            let .Some(segs) = lhs.qualified_segments() else {
+                return lhs
+            }
+            let type_name: str = std.text.join(segs, ".")
+            lhs = p.parse_struct_literal(move type_name)
+            can_struct = false
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn Parser.normalize_ident(mut p: Parser, tok: Token, allow_quoted: bool) -> (str, bool) {
+    let text: str = p.token_text(tok)
+    if !text.starts_with("`") {
+        return (text, false)
+    }
+    if !allow_quoted {
+        p.report_error(tok, "unexpected quoted identifier")
+        return ("", true)
+    }
+    if !p.enable_ident_escape {
+        p.report_error(tok, "unsupported syntax: '`'")
+        return ("", true)
+    }
+    if text.len() < 3 || !text.ends_with("`") {
+        p.report_error(tok, "invalid quoted identifier")
+        return ("", true)
+    }
+    let inner: str = text[1..text.len() - 1].clone()
+    let b: [u8] = inner
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '.' || c == '-' || c == '/' || c == ' '
+        if !ok {
+            p.report_error(tok, "invalid character in quoted identifier")
+            return ("", true)
+        }
+    }
+    (inner, true)
+}
+
+priv fn Parser.parse_primary(mut p: Parser) -> (Expr, bool) {
+    match p.peek_tok.kind {
+        .LeftParen => {
+            let _ = p.next_token()
+            let inner: Expr = p.parse_expr()
+            let _ = p.expect(TokenKind.RightParen, "expected ')'")
+            (inner, false)
+        },
+        .Null => {
+            let _ = p.next_token()
+            (p.mk_expr(ExprKind.Literal(Literal.Null)), false)
+        },
+        .True => {
+            let _ = p.next_token()
+            (p.mk_expr(ExprKind.Literal(Literal.Bool(true))), false)
+        },
+        .False => {
+            let _ = p.next_token()
+            (p.mk_expr(ExprKind.Literal(Literal.Bool(false))), false)
+        },
+        .Int => (p.parse_int_literal(), false),
+        .Uint => (p.parse_uint_literal(), false),
+        .Float => (p.parse_float_literal(), false),
+        .String => (p.parse_string_literal(), false),
+        .Bytes => (p.parse_bytes_literal(), false),
+        .LeftBracket => (p.parse_list_literal(), false),
+        .LeftBrace => (p.parse_map_literal(), false),
+        .Dot => p.parse_ident_or_call(),
+        .Ident => p.parse_ident_or_call(),
+        .ReservedWord => p.parse_ident_or_call(),
+        _ => {
+            let bad: Token = p.next_token()
+            if bad.kind != TokenKind.Error {
+                if bad.kind == TokenKind.End {
+                    p.report_error(bad, "syntax error: unexpected <EOF>, expected expression")
+                } else {
+                    p.report_error(bad, "syntax error: unexpected token '${p.token_text(bad)}'")
+                }
+            }
+            (p.mk_expr(ExprKind.Literal(Literal.Null)), false)
+        },
+    }
+}
+
+priv fn Parser.parse_ident_or_call(mut p: Parser) -> (Expr, bool) {
+    let leading_dot: bool = false
+    if p.peek_tok.kind == TokenKind.Dot {
+        let _ = p.next_token()
+        leading_dot = true
+    }
+    let id_tok: Token = p.next_token()
+    if id_tok.kind != TokenKind.Ident && id_tok.kind != TokenKind.ReservedWord {
+        if id_tok.kind != TokenKind.Error {
+            p.report_error(id_tok, "expected identifier")
+        }
+        return (p.mk_expr(ExprKind.Literal(Literal.Null)), false)
+    }
+    let (id_text, is_quoted): (str, bool) = p.normalize_ident(id_tok, false)
+    if id_tok.kind == TokenKind.ReservedWord && !p.is_struct_creation_ahead() {
+        p.report_error(id_tok, "reserved identifier: $id_text")
+    }
+    let name: str = if leading_dot { ".$id_text" } else { id_text }
+    if p.peek_tok.kind == TokenKind.LeftParen {
+        let _ = p.next_token() // consume '('
+        let args: Vec<Expr> = p.parse_call_args()
+        let expr: Expr = p.build_global_call_or_macro(id_tok, move name, move args)
+        return (expr, false)
+    }
+    (p.mk_expr(ExprKind.Ident(move name)), !is_quoted)
+}
+
+priv fn Parser.parse_call_args(mut p: Parser) -> Vec<Expr> {
+    let args: Vec<Expr> = []
+    if p.peek_tok.kind != TokenKind.RightParen && p.peek_tok.kind != TokenKind.End {
+        loop {
+            args.push(p.parse_expr())
+            if p.peek_tok.kind == TokenKind.Comma {
+                let _ = p.next_token()
+                if p.peek_tok.kind == TokenKind.RightParen {
+                    p.report_error(p.peek_tok, "trailing comma not allowed in argument list")
+                    break
+                }
+                continue
+            }
+            break
+        }
+    }
+    let _ = p.expect(TokenKind.RightParen, "expected ')'")
+    args
+}
+
+priv fn Parser.parse_list_literal(mut p: Parser) -> Expr {
+    let _ = p.next_token() // consume '['
+    let elems: Vec<Expr> = []
+    while p.peek_tok.kind != TokenKind.RightBracket && p.peek_tok.kind != TokenKind.End && !p.depth_exceeded {
+        elems.push(p.parse_expr())
+        if p.peek_tok.kind == TokenKind.Comma {
+            let _ = p.next_token()
+            if p.peek_tok.kind == TokenKind.RightBracket { break }
+            continue
+        }
+        break
+    }
+    let _ = p.expect(TokenKind.RightBracket, "expected ']'")
+    p.mk_expr(ExprKind.List(move elems))
+}
+
+priv fn Parser.parse_map_literal(mut p: Parser) -> Expr {
+    let _ = p.next_token() // consume '{'
+    let entries: Vec<MapEntry> = []
+    while p.peek_tok.kind != TokenKind.RightBrace && p.peek_tok.kind != TokenKind.End && !p.depth_exceeded {
+        let key: Expr = p.parse_expr()
+        if !p.expect(TokenKind.Colon, "expected ':' in map entry") {
+            break
+        }
+        let value: Expr = p.parse_expr()
+        entries.push(MapEntry { key: move key, value: move value })
+        if p.peek_tok.kind == TokenKind.Comma {
+            let _ = p.next_token()
+            if p.peek_tok.kind == TokenKind.RightBrace { break }
+            continue
+        }
+        break
+    }
+    let _ = p.expect(TokenKind.RightBrace, "expected '}'")
+    p.mk_expr(ExprKind.Map(move entries))
+}
+
+priv fn Parser.parse_struct_literal(mut p: Parser, move type_name: str) -> Expr {
+    let _ = p.next_token() // consume '{'
+    let fields: Vec<StructField> = []
+    while p.peek_tok.kind != TokenKind.RightBrace && p.peek_tok.kind != TokenKind.End && !p.depth_exceeded {
+        let ftok: Token = p.next_token()
+        if ftok.kind != TokenKind.Ident && ftok.kind != TokenKind.ReservedWord {
+            p.report_error(ftok, "expected struct field name")
+            break
+        }
+        let (fname, _): (str, bool) = p.normalize_ident(ftok, true)
+        if !p.expect(TokenKind.Colon, "expected ':' in struct field") {
+            break
+        }
+        let fval: Expr = p.parse_expr()
+        fields.push(StructField { name: move fname, value: move fval })
+        if p.peek_tok.kind == TokenKind.Comma {
+            let _ = p.next_token()
+            if p.peek_tok.kind == TokenKind.RightBrace { break }
+            continue
+        }
+        break
+    }
+    let _ = p.expect(TokenKind.RightBrace, "expected '}'")
+    p.mk_expr(ExprKind.Struct(StructExpr {
+        type_name: move type_name,
+        fields: move fields,
+    }))
+}
+
+// --- Literal parsers ---
+
+priv fn Parser.parse_int_literal(mut p: Parser) -> Expr {
+    let tok: Token = p.next_token()
+    let text: str = p.token_text(tok)
+    let parsed: Option<i64> = if text.starts_with("0x") || text.starts_with("0X") {
+        let hex: str = text[2..text.len()].clone()
+        try {
+            .Some(std.num.parse_i64_radix(hex, 16u8)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    } else {
+        try {
+            .Some(std.num.parse_i64(text)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    }
+    match parsed {
+        .Some(v) => p.mk_expr(ExprKind.Literal(Literal.Int(v))),
+        .None => {
+            p.report_error(tok, "invalid int literal")
+            p.mk_expr(ExprKind.Literal(Literal.Null))
+        },
+    }
+}
+
+priv fn Parser.parse_negative_int_literal(mut p: Parser) -> Expr {
+    let tok: Token = p.next_token()
+    let text: str = p.token_text(tok)
+    let parsed: Option<i64> = if text.starts_with("0x") || text.starts_with("0X") {
+        let neg_hex: str = "-${text[2..text.len()]}"
+        try {
+            .Some(std.num.parse_i64_radix(neg_hex, 16u8)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    } else {
+        let neg_dec: str = "-$text"
+        try {
+            .Some(std.num.parse_i64(neg_dec)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    }
+    match parsed {
+        .Some(v) => p.mk_expr(ExprKind.Literal(Literal.Int(v))),
+        .None => {
+            p.report_error(tok, "invalid int literal")
+            p.mk_expr(ExprKind.Literal(Literal.Null))
+        },
+    }
+}
+
+priv fn Parser.parse_uint_literal(mut p: Parser) -> Expr {
+    let tok: Token = p.next_token()
+    let raw: str = p.token_text(tok)
+    let text: str = raw[0..raw.len() - 1].clone()
+    let parsed: Option<u64> = if text.starts_with("0x") || text.starts_with("0X") {
+        let hex: str = text[2..text.len()].clone()
+        try {
+            .Some(std.num.parse_u64_radix(hex, 16u8)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    } else {
+        try {
+            .Some(std.num.parse_u64(text)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    }
+    match parsed {
+        .Some(v) => p.mk_expr(ExprKind.Literal(Literal.UInt(v))),
+        .None => {
+            p.report_error(tok, "invalid uint literal")
+            p.mk_expr(ExprKind.Literal(Literal.Null))
+        },
+    }
+}
+
+priv fn Parser.parse_float_literal(mut p: Parser) -> Expr {
+    let tok: Token = p.next_token()
+    let text: str = p.token_text(tok)
+    let parsed: Option<f64> = try {
+        let v: f64 = std.num.parse_f64(text)?
+        if f64_is_finite(v) { .Some(v) } else { .None }
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => p.mk_expr(ExprKind.Literal(Literal.Float(v))),
+        .None => {
+            p.report_error(tok, "invalid double literal")
+            p.mk_expr(ExprKind.Literal(Literal.Null))
+        },
+    }
+}
+
+priv fn Parser.parse_negative_float_literal(mut p: Parser) -> Expr {
+    let tok: Token = p.next_token()
+    let text: str = p.token_text(tok)
+    let parsed: Option<f64> = try {
+        let v: f64 = std.num.parse_f64(text)?
+        if f64_is_finite(v) { .Some(-v) } else { .None }
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => p.mk_expr(ExprKind.Literal(Literal.Float(v))),
+        .None => {
+            p.report_error(tok, "invalid double literal")
+            p.mk_expr(ExprKind.Literal(Literal.Null))
+        },
+    }
+}
+
+priv fn Parser.parse_string_literal(mut p: Parser) -> Expr {
+    let tok: Token = p.next_token()
+    let raw: str = p.token_text(tok)
+    match unescape_string_literal(raw) {
+        .Ok(s) => p.mk_expr(ExprKind.Literal(Literal.String(move s))),
+        .Err(msg) => {
+            p.report_error(tok, msg)
+            p.mk_expr(ExprKind.Literal(Literal.Null))
+        },
+    }
+}
+
+priv fn Parser.parse_bytes_literal(mut p: Parser) -> Expr {
+    let tok: Token = p.next_token()
+    let raw: str = p.token_text(tok)
+    match unescape_bytes_literal(raw) {
+        .Ok(bs) => p.mk_expr(ExprKind.Literal(Literal.Bytes(move bs))),
+        .Err(msg) => {
+            p.report_error(tok, msg)
+            p.mk_expr(ExprKind.Literal(Literal.Null))
+        },
+    }
+}
+
+// --- Standard CEL macro expansion ---
+
+priv fn extract_simple_ident(expr: Expr) -> Option<str> {
+    match expr.kind {
+        .Ident(name) => {
+            if name.starts_with(".") { .None } else { .Some(name.clone()) }
+        },
+        _ => .None,
+    }
+}
+
+priv fn Parser.build_global_call_or_macro(mut p: Parser, tok: Token, move func_name: str, move args: Vec<Expr>) -> Expr {
+    if !p.depth_exceeded && func_name == "has" && args.len() == 1 {
+        let arg: Expr = args[0].clone()
+        match arg.kind {
+            .Select(sel) => {
+                if sel.test_only {
+                    p.report_error(tok, "invalid argument to has() macro")
+                    return p.mk_expr(ExprKind.Literal(Literal.Null))
+                }
+                return p.mk_expr(ExprKind.Select(SelectExpr {
+                    operand: move sel.operand,
+                    field: move sel.field,
+                    test_only: true,
+                }))
+            },
+            _ => {
+                p.report_error(tok, "invalid argument to has() macro")
+                return p.mk_expr(ExprKind.Literal(Literal.Null))
+            },
+        }
+    }
+    p.mk_expr(ExprKind.Call(CallExpr {
+        target: .None,
+        func_name: move func_name,
+        args: move args,
+    }))
+}
+
+priv fn Parser.build_receiver_call_or_macro(
+    mut p: Parser,
+    tok: Token,
+    move target: Expr,
+    move func_name: str,
+    move args: Vec<Expr>,
+) -> Expr {
+    if !p.depth_exceeded {
+        if func_name == "all" && args.len() == 2 {
+            return p.expand_all(tok, move target, args[0].clone(), args[1].clone())
+        }
+        if func_name == "exists" && args.len() == 2 {
+            return p.expand_exists(tok, move target, args[0].clone(), args[1].clone())
+        }
+        if (func_name == "exists_one" || func_name == "existsOne") && args.len() == 2 {
+            return p.expand_exists_one(tok, move target, args[0].clone(), args[1].clone())
+        }
+        if func_name == "map" && args.len() == 2 {
+            return p.expand_map(tok, move target, args[0].clone(), .None, args[1].clone())
+        }
+        if func_name == "map" && args.len() == 3 {
+            return p.expand_map(tok, move target, args[0].clone(), .Some(args[1].clone()), args[2].clone())
+        }
+        if func_name == "filter" && args.len() == 2 {
+            return p.expand_filter(tok, move target, args[0].clone(), args[1].clone())
+        }
+        if p.enable_bindings && func_name == "bind" && args.len() == 3 {
+            if extract_simple_ident(target) is .Some(ns) {
+                if ns == "cel" {
+                    return p.expand_cel_bind(tok, args[0].clone(), args[1].clone(), args[2].clone())
+                }
+            }
+        }
+    }
+    p.mk_expr(ExprKind.Call(CallExpr {
+        target: .Some(Box.new(move target)),
+        func_name: move func_name,
+        args: move args,
+    }))
+}
+
+priv fn Parser.expand_all(mut p: Parser, tok: Token, move range: Expr, var_expr: Expr, move pred: Expr) -> Expr {
+    let .Some(iter_var) = extract_simple_ident(var_expr) else {
+        p.report_error(tok, "argument must be a simple name")
+        return p.mk_expr(ExprKind.Literal(Literal.Null))
+    }
+    let accu_init: Expr = p.mk_expr(ExprKind.Literal(Literal.Bool(true)))
+    let accu_ref1: Expr = p.mk_expr(ExprKind.Ident(ACCU_VAR))
+    let cond_args: Vec<Expr> = [move accu_ref1]
+    let loop_cond: Expr = p.mk_expr(ExprKind.Call(CallExpr {
+        target: .None,
+        func_name: OP_NOT_STRICTLY_FALSE,
+        args: move cond_args,
+    }))
+    let accu_ref2: Expr = p.mk_expr(ExprKind.Ident(ACCU_VAR))
+    let step_args: Vec<Expr> = [move accu_ref2, move pred]
+    let loop_step: Expr = p.mk_expr(ExprKind.Call(CallExpr {
+        target: .None,
+        func_name: OP_LOGICAL_AND,
+        args: move step_args,
+    }))
+    let result: Expr = p.mk_expr(ExprKind.Ident(ACCU_VAR))
+    p.mk_expr(ExprKind.Comprehension(Box.new(ComprehensionExpr {
+        iter_range: move range,
+        iter_var: move iter_var,
+        accu_var: ACCU_VAR,
+        accu_init: move accu_init,
+        loop_cond: move loop_cond,
+        loop_step: move loop_step,
+        result: move result,
+    })))
+}
+
+priv fn Parser.expand_exists(mut p: Parser, tok: Token, move range: Expr, var_expr: Expr, move pred: Expr) -> Expr {
+    let .Some(iter_var) = extract_simple_ident(var_expr) else {
+        p.report_error(tok, "argument must be a simple name")
+        return p.mk_expr(ExprKind.Literal(Literal.Null))
+    }
+    let accu_init: Expr = p.mk_expr(ExprKind.Literal(Literal.Bool(false)))
+    let accu_ref1: Expr = p.mk_expr(ExprKind.Ident(ACCU_VAR))
+    let not_args: Vec<Expr> = [move accu_ref1]
+    let not_accu: Expr = p.mk_expr(ExprKind.Call(CallExpr {
+        target: .None,
+        func_name: OP_LOGICAL_NOT,
+        args: move not_args,
+    }))
+    let cond_args: Vec<Expr> = [move not_accu]
+    let loop_cond: Expr = p.mk_expr(ExprKind.Call(CallExpr {
+        target: .None,
+        func_name: OP_NOT_STRICTLY_FALSE,
+        args: move cond_args,
+    }))
+    let accu_ref2: Expr = p.mk_expr(ExprKind.Ident(ACCU_VAR))
+    let step_args: Vec<Expr> = [move accu_ref2, move pred]
+    let loop_step: Expr = p.mk_expr(ExprKind.Call(CallExpr {
+        target: .None,
+        func_name: OP_LOGICAL_OR,
+        args: move step_args,
+    }))
+    let result: Expr = p.mk_expr(ExprKind.Ident(ACCU_VAR))
+    p.mk_expr(ExprKind.Comprehension(Box.new(ComprehensionExpr {
+        iter_range: move range,
+        iter_var: move iter_var,
+        accu_var: ACCU_VAR,
+        accu_init: move accu_init,
+        loop_cond: move loop_cond,
+        loop_step: move loop_step,
+        result: move result,
+    })))
+}
+
+priv fn Parser.expand_exists_one(mut p: Parser, tok: Token, move range: Expr, var_expr: Expr, move pred: Expr) -> Expr {
+    let .Some(iter_var) = extract_simple_ident(var_expr) else {
+        p.report_error(tok, "argument must be a simple name")
+        return p.mk_expr(ExprKind.Literal(Literal.Null))
+    }
+    let accu_init: Expr = p.mk_expr(ExprKind.Literal(Literal.Int(0)))
+    let loop_cond: Expr = p.mk_expr(ExprKind.Literal(Literal.Bool(true)))
+    let accu_ref1: Expr = p.mk_expr(ExprKind.Ident(ACCU_VAR))
+    let one1: Expr = p.mk_expr(ExprKind.Literal(Literal.Int(1)))
+    let add_args: Vec<Expr> = [move accu_ref1, move one1]
+    let inc: Expr = p.mk_expr(ExprKind.Call(CallExpr {
+        target: .None,
+        func_name: OP_ADD,
+        args: move add_args,
+    }))
+    let accu_ref2: Expr = p.mk_expr(ExprKind.Ident(ACCU_VAR))
+    let cond_args: Vec<Expr> = [move pred, move inc, move accu_ref2]
+    let loop_step: Expr = p.mk_expr(ExprKind.Call(CallExpr {
+        target: .None,
+        func_name: OP_CONDITIONAL,
+        args: move cond_args,
+    }))
+    let accu_ref3: Expr = p.mk_expr(ExprKind.Ident(ACCU_VAR))
+    let one2: Expr = p.mk_expr(ExprKind.Literal(Literal.Int(1)))
+    let eq_args: Vec<Expr> = [move accu_ref3, move one2]
+    let result: Expr = p.mk_expr(ExprKind.Call(CallExpr {
+        target: .None,
+        func_name: OP_EQUALS,
+        args: move eq_args,
+    }))
+    p.mk_expr(ExprKind.Comprehension(Box.new(ComprehensionExpr {
+        iter_range: move range,
+        iter_var: move iter_var,
+        accu_var: ACCU_VAR,
+        accu_init: move accu_init,
+        loop_cond: move loop_cond,
+        loop_step: move loop_step,
+        result: move result,
+    })))
+}
+
+priv fn Parser.expand_map(
+    mut p: Parser,
+    tok: Token,
+    move range: Expr,
+    var_expr: Expr,
+    move filter_opt: Option<Expr>,
+    move transform: Expr,
+) -> Expr {
+    let .Some(iter_var) = extract_simple_ident(var_expr) else {
+        p.report_error(tok, "argument must be a simple name")
+        return p.mk_expr(ExprKind.Literal(Literal.Null))
+    }
+    let empty_list: Vec<Expr> = []
+    let accu_init: Expr = p.mk_expr(ExprKind.List(move empty_list))
+    let loop_cond: Expr = p.mk_expr(ExprKind.Literal(Literal.Bool(true)))
+    let accu_ref1: Expr = p.mk_expr(ExprKind.Ident(ACCU_VAR))
+    let single_list: Vec<Expr> = [move transform]
+    let item_list: Expr = p.mk_expr(ExprKind.List(move single_list))
+    let add_args: Vec<Expr> = [move accu_ref1, move item_list]
+    let append_expr: Expr = p.mk_expr(ExprKind.Call(CallExpr {
+        target: .None,
+        func_name: OP_ADD,
+        args: move add_args,
+    }))
+    let loop_step: Expr = match move filter_opt {
+        .Some(filt) => {
+            let accu_ref2: Expr = p.mk_expr(ExprKind.Ident(ACCU_VAR))
+            let cond_args: Vec<Expr> = [move filt, move append_expr, move accu_ref2]
+            p.mk_expr(ExprKind.Call(CallExpr {
+                target: .None,
+                func_name: OP_CONDITIONAL,
+                args: move cond_args,
+            }))
+        },
+        .None => move append_expr,
+    }
+    let result: Expr = p.mk_expr(ExprKind.Ident(ACCU_VAR))
+    p.mk_expr(ExprKind.Comprehension(Box.new(ComprehensionExpr {
+        iter_range: move range,
+        iter_var: move iter_var,
+        accu_var: ACCU_VAR,
+        accu_init: move accu_init,
+        loop_cond: move loop_cond,
+        loop_step: move loop_step,
+        result: move result,
+    })))
+}
+
+priv fn Parser.expand_filter(mut p: Parser, tok: Token, move range: Expr, var_expr: Expr, move pred: Expr) -> Expr {
+    let .Some(iter_var) = extract_simple_ident(var_expr) else {
+        p.report_error(tok, "argument must be a simple name")
+        return p.mk_expr(ExprKind.Literal(Literal.Null))
+    }
+    let item_ident: Expr = p.mk_expr(ExprKind.Ident(iter_var.clone()))
+    p.expand_map(tok, move range, p.mk_expr(ExprKind.Ident(move iter_var)), .Some(move pred), move item_ident)
+}
+
+priv fn Parser.expand_cel_bind(mut p: Parser, tok: Token, var_expr: Expr, move init: Expr, move body: Expr) -> Expr {
+    let .Some(var_name) = extract_simple_ident(var_expr) else {
+        p.report_error(tok, "bind() variable names must be simple identifiers")
+        return p.mk_expr(ExprKind.Literal(Literal.Null))
+    }
+    let empty_list: Vec<Expr> = []
+    let iter_range: Expr = p.mk_expr(ExprKind.List(move empty_list))
+    let loop_cond: Expr = p.mk_expr(ExprKind.Literal(Literal.Bool(false)))
+    let loop_step: Expr = p.mk_expr(ExprKind.Ident(var_name.clone()))
+    p.mk_expr(ExprKind.Comprehension(Box.new(ComprehensionExpr {
+        iter_range: move iter_range,
+        iter_var: "#unused",
+        accu_var: move var_name,
+        accu_init: move init,
+        loop_cond: move loop_cond,
+        loop_step: move loop_step,
+        result: move body,
+    })))
+}

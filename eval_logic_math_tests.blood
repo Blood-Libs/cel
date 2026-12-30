@@ -1,0 +1,205 @@
+/// Tests for CEL arithmetic, overflow safety, IEEE-754 doubles, heterogeneous equality
+/// and ordering, 3-valued short-circuit/error-absorbing logic, lists, maps, and structs.
+namespace cel
+
+priv fn run(src: str) -> Result<Value, ExecError> fails { ParseErrors } {
+    let prog: Program = compile(src)?
+    try {
+        .Ok(prog.execute(Context.new())?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn assert_eval_true(src: str) fails { CelError } {
+    assert eval(src, Context.new())? == Value.Bool(true)
+}
+
+test "int64 arithmetic and overflow protection" {
+    assert_eval_true("40 + 2 == 42")?
+    assert_eval_true("42 + (-7) == 35")?
+    assert_eval_true("-4 + (-2) == -6")?
+    assert_eval_true("42 - 12 == 30")?
+    assert_eval_true("42 - (-22) == 64")?
+    assert_eval_true("42 * 2 == 84")?
+    assert_eval_true("40 * (-2) == -80")?
+    assert_eval_true("-30 * (-2) == 60")?
+    assert_eval_true("42 / 2 == 21")?
+    assert_eval_true("-20 / 2 == -10")?
+    assert_eval_true("-80 / (-2) == 40")?
+    assert_eval_true("47 % 5 == 2")?
+    assert_eval_true("43 % (-5) == 3")?
+    assert_eval_true("-42 % (-5) == -2")?
+    assert_eval_true("-3 % 5 == -3")?
+    assert_eval_true("-(42) == -42")?
+    assert_eval_true("-(-42) == 42")?
+    assert_eval_true("-(-9223372036854775807) == 9223372036854775807")?
+
+    // Must return typed CEL errors, NEVER trap!
+    assert run("9223372036854775807 + 1")? is .Err(.Overflow { .. })
+    assert run("-9223372036854775808 - 1")? is .Err(.Overflow { .. })
+    assert run("9223372036854775807 * 2")? is .Err(.Overflow { .. })
+    assert run("-9223372036854775808 / -1")? is .Err(.Overflow { .. })
+    assert run("-9223372036854775808 % -1")? is .Err(.Overflow { .. })
+    assert run("-(-9223372036854775808)")? is .Err(.Overflow { .. })
+    assert run("1 / 0")? is .Err(.DivisionByZero)
+    assert run("34 % 0")? is .Err(.RemainderByZero)
+}
+
+test "uint64 arithmetic and overflow protection" {
+    assert_eval_true("40u + 2u == 42u")?
+    assert_eval_true("42u - 12u == 30u")?
+    assert_eval_true("6u * 7u == 42u")?
+    assert_eval_true("42u / 5u == 8u")?
+    assert_eval_true("42u % 5u == 2u")?
+
+    assert run("18446744073709551615u + 1u")? is .Err(.Overflow { .. })
+    assert run("0u - 1u")? is .Err(.Overflow { .. })
+    assert run("18446744073709551615u * 2u")? is .Err(.Overflow { .. })
+    assert run("1u / 0u")? is .Err(.DivisionByZero)
+    assert run("1u % 0u")? is .Err(.RemainderByZero)
+    assert run("-(42u)")? is .Err(.NoSuchOverload { .. })
+    assert run("-false")? is .Err(.NoSuchOverload { .. })
+}
+
+test "double ieee754 arithmetic and nan comparisons" {
+    assert_eval_true("1.5 + 2.5 == 4.0")?
+    assert_eval_true("5.0 - 2.25 == 2.75")?
+    assert_eval_true("2.5 * 4.0 == 10.0")?
+    assert_eval_true("7.0 / 2.0 == 3.5")?
+    assert_eval_true("-(1.5) == -1.5")?
+
+    // IEEE 754 infinities and NaN
+    assert_eval_true("1.0 / 0.0 == double('infinity')")?
+    assert_eval_true("-1.0 / 0.0 == double('-infinity')")?
+    assert_eval_true("1.0 / 0.0 > 1e300")?
+    assert_eval_true("-1.0 / 0.0 < -1e300")?
+    assert_eval_true("(0.0 / 0.0 == 0.0 / 0.0) == false")?
+    assert_eval_true("0.0 / 0.0 != 0.0 / 0.0")?
+    assert_eval_true("(0.0 / 0.0 == 1.0) == false")?
+    assert_eval_true("(1.0 == 0.0 / 0.0) == false")?
+    assert_eval_true("(0.0 / 0.0 < 1.0) == false")?
+    assert_eval_true("(0.0 / 0.0 <= 1.0) == false")?
+    assert_eval_true("(0.0 / 0.0 > 1.0) == false")?
+    assert_eval_true("(0.0 / 0.0 >= 1.0) == false")?
+    assert_eval_true("(1 < 0.0 / 0.0) == false")?
+    assert_eval_true("(1u <= 0.0 / 0.0) == false")?
+    assert run("1.5 % 1.0")? is .Err(.NoSuchOverload { .. })
+}
+
+test "heterogeneous equality and ordering" {
+    assert_eval_true("1 == 1u && 1u == 1")?
+    assert_eval_true("1 == 1.0 && 1.0 == 1")?
+    assert_eval_true("1u == 1.0 && 1.0 == 1u")?
+    assert_eval_true("0 == -0.0 && 0u == -0.0")?
+    assert_eval_true("-1 != 18446744073709551615u")?
+    assert_eval_true("18446744073709551615u != -1")?
+    assert_eval_true("9223372036854775807 == 9223372036854775807u")?
+    assert_eval_true("9223372036854775807 != 9223372036854775808u")?
+    assert_eval_true("-1 < 0u && 0u > -1")?
+    assert_eval_true("1 < 1.5 && 1.5 > 1u")?
+    assert_eval_true("18446744073709551615u > 9223372036854775807")?
+
+    assert_eval_true("null == null && null != false && 1 != '1'")?
+    assert_eval_true("false < true && !(true < false)")?
+    assert_eval_true("'abc' < 'abd' && b'a' < b'ab' && b'ab' < b'b'")?
+    assert_eval_true("[1, 2, 3] == [1u, 2.0, 3]")?
+    assert_eval_true("[1, 2] + [3, 4] == [1, 2, 3, 4]")?
+    assert_eval_true("'foo' + 'bar' == 'foobar'")?
+    assert_eval_true("b'foo' + b'bar' == b'foobar'")?
+
+    assert run("1 > '1'")? is .Err(.NoSuchOverload { .. })
+    assert run("null < null")? is .Err(.NoSuchOverload { .. })
+    assert run("1 + 1u")? is .Err(.NoSuchOverload { .. })
+}
+
+test "logical short circuit and cel error absorption" {
+    // Standard truth tables
+    assert_eval_true("true && true")?
+    assert_eval_true("(true && false) == false")?
+    assert_eval_true("(false && true) == false")?
+    assert_eval_true("(false && false) == false")?
+    assert_eval_true("true || true")?
+    assert_eval_true("true || false")?
+    assert_eval_true("false || true")?
+    assert_eval_true("(false || false) == false")?
+
+    // Short-circuit avoids evaluating RHS
+    assert_eval_true("(false && (2 / 0 > 3 ? false : true)) == false")?
+    assert_eval_true("true || (2 / 0 > 3 ? false : true)")?
+    assert_eval_true("(false && 32) == false")?
+    assert_eval_true("true || 32")?
+
+    // CEL spec commutative error/type absorption: error && false == false, error || true == true
+    assert_eval_true("((2 / 0 > 3 ? false : true) && false) == false")?
+    assert_eval_true("(2 / 0 > 3 ? false : true) || true")?
+    assert_eval_true("('horses' && false) == false")?
+    assert_eval_true("'horses' || true")?
+
+    // Non-absorbing combinations must surface the error
+    assert run("true && 1 / 0 != 0")? is .Err(.DivisionByZero)
+    assert run("1 / 0 != 0 && true")? is .Err(.DivisionByZero)
+    assert run("false || 1 / 0 != 0")? is .Err(.DivisionByZero)
+    assert run("1 / 0 != 0 || false")? is .Err(.DivisionByZero)
+    assert run("'less filling' && 'tastes great'")? is .Err(.NoSuchOverload { .. })
+    assert run("'a' || 'b'")? is .Err(.NoSuchOverload { .. })
+
+    // Conditional ternary short-circuit
+    assert_eval_true("(true ? 1 : 1 / 0) == 1")?
+    assert_eval_true("(false ? 1 / 0 : 'bar') == 'bar'")?
+    assert_eval_true("(true ? 'cows' : 17) == 'cows'")?
+    assert run("2 / 0 > 4 ? 'baz' : 'quux'")? is .Err(.DivisionByZero)
+    assert run("'cows' ? false : 17")? is .Err(.NoSuchOverload { .. })
+}
+
+test "lists maps structs indexing and numeric map key lookup" {
+    assert_eval_true("[10, 20, 30][0] == 10")?
+    assert_eval_true("[10, 20, 30][1u] == 20")?
+    assert_eval_true("[10, 20, 30][2.0] == 30")?
+    assert_eval_true("20 in [10, 20u, 30]")?
+    assert_eval_true("!(99 in [10, 20, 30])")?
+
+    assert run("[10, 20][-1]")? is .Err(.IndexOutOfBounds { .. })
+    assert run("[10, 20][2]")? is .Err(.IndexOutOfBounds { .. })
+    assert run("[10, 20][0.5]")? is .Err(.NoSuchOverload { .. })
+    assert run("'foobar'[0]")? is .Err(.NoSuchOverload { .. })
+
+    // Numeric map key lookup matching cel-rust / cel-go
+    assert_eval_true("{1u: 'x'}[1] == 'x'")?
+    assert_eval_true("{1: 'x'}[1u] == 'x'")?
+    assert_eval_true("{1u: 'x'}[1.0] == 'x'")?
+    assert_eval_true("{1: 'x'}[1.0] == 'x'")?
+    assert_eval_true("{0: 'x'}[-0.0] == 'x'")?
+    assert_eval_true("{9223372036854775807u: 'x'}[9223372036854775807] == 'x'")?
+    assert_eval_true("{9223372036854775808u: 'x'}[9223372036854775808.0] == 'x'")?
+    assert_eval_true("{9007199254740992: 'x'}[9007199254740992.0] == 'x'")?
+    assert_eval_true("1 in {1u: 'x'} && 1.0 in {1u: 'x'} && !(1.5 in {1u: 'x'})")?
+    assert_eval_true("{1: 'a'} == {1u: 'a'} && {1u: 'a'} == {1: 'a'}")?
+
+    // Lossy/out-of-range numeric map lookups miss with NoSuchKey
+    assert run("{1: 'x'}[1.5]")? is .Err(.NoSuchKey { .. })
+    assert run("{18446744073709551615u: 'x'}[-1]")? is .Err(.NoSuchKey { .. })
+    assert run("{9007199254740993: 'x'}[9007199254740992.0]")? is .Err(.NoSuchKey { .. })
+    assert run("{-9223372036854775808: 'x'}[-9223372036854775808.0]")? is .Err(.NoSuchKey { .. })
+    assert run("{1: 'x'}[0.0 / 0.0]")? is .Err(.NoSuchKey { .. })
+    assert run("{1: 'x'}[1.0 / 0.0]")? is .Err(.NoSuchKey { .. })
+
+    // Duplicate keys in map literals (including numeric cross-type)
+    assert run("{1: 'a', 1: 'b'}")? is .Err(.DuplicateKey { .. })
+    assert run("{1: 'a', 1u: 'b'}")? is .Err(.DuplicateKey { .. })
+    assert run("{null: true}")? is .Err(.UnsupportedKeyType { .. })
+
+    // Values that cannot be map keys are simply not `in` any map
+    assert_eval_true("!([1] in {1: 2})")?
+    assert_eval_true("!(null in {1: 2})")?
+    assert_eval_true("!({1: 2} in {1: 2})")?
+    assert_eval_true("!([1] in {})")?
+
+    // Struct literal construction, field access, indexing, equality, and type()
+    assert_eval_true("acme.User{name: 'Ada', age: 30}.name == 'Ada'")?
+    assert_eval_true("acme.User{name: 'Ada', age: 30}['age'] == 30")?
+    assert_eval_true("has(acme.User{name: 'Ada'}.name) && !has(acme.User{name: 'Ada'}.email)")?
+    assert_eval_true("acme.User{name: 'Ada'} == acme.User{name: 'Ada'}")?
+    assert_eval_true("acme.User{name: 'Ada'} != other.User{name: 'Ada'}")?
+    assert_eval_true("type(acme.User{name: 'Ada'}) == type(acme.User{name: 'Bob'})")?
+}

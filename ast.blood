@@ -1,0 +1,243 @@
+/// CEL Abstract Syntax Tree, canonical operator names, and static reference inspection.
+namespace cel
+
+// Canonical CEL operator function names (per cel-spec).
+pub const OP_CONDITIONAL: str = "_?_:_"
+pub const OP_LOGICAL_OR: str = "_||_"
+pub const OP_LOGICAL_AND: str = "_&&_"
+pub const OP_LOGICAL_NOT: str = "!_"
+pub const OP_NEGATE: str = "-_"
+pub const OP_ADD: str = "_+_"
+pub const OP_SUB: str = "_-_"
+pub const OP_MUL: str = "_*_"
+pub const OP_DIV: str = "_/_"
+pub const OP_MOD: str = "_%_"
+pub const OP_EQUALS: str = "_==_"
+pub const OP_NOT_EQUALS: str = "_!=_"
+pub const OP_LESS: str = "_<_"
+pub const OP_LESS_EQUALS: str = "_<=_"
+pub const OP_GREATER: str = "_>_"
+pub const OP_GREATER_EQUALS: str = "_>=_"
+pub const OP_IN: str = "@in"
+pub const OP_INDEX: str = "_[_]"
+pub const OP_NOT_STRICTLY_FALSE: str = "@not_strictly_false"
+
+/// Standard comprehension accumulator name (invalid as user CEL identifier).
+pub const ACCU_VAR: str = "@result"
+
+/// Scalar literal values in the AST.
+@derive(Eq, Show)
+pub enum Literal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    String(str),
+    Bytes(Vec<u8>),
+}
+
+/// AST expression node with a unique monotonic expression ID.
+@derive(Eq, Show)
+pub struct Expr {
+    pub id: u64,
+    pub kind: ExprKind,
+}
+
+@derive(Eq, Show)
+pub enum ExprKind {
+    Literal(Literal),
+    Ident(str),
+    Select(SelectExpr),
+    Call(CallExpr),
+    List(Vec<Expr>),
+    Map(Vec<MapEntry>),
+    Struct(StructExpr),
+    Comprehension(Box<ComprehensionExpr>),
+}
+
+@derive(Eq, Show)
+pub struct SelectExpr {
+    pub operand: Box<Expr>,
+    pub field: str,
+    pub test_only: bool,
+}
+
+@derive(Eq, Show)
+pub struct CallExpr {
+    pub target: Option<Box<Expr>>,
+    pub func_name: str,
+    pub args: Vec<Expr>,
+}
+
+@derive(Eq, Show)
+pub struct MapEntry {
+    pub key: Expr,
+    pub value: Expr,
+}
+
+@derive(Eq, Show)
+pub struct StructField {
+    pub name: str,
+    pub value: Expr,
+}
+
+@derive(Eq, Show)
+pub struct StructExpr {
+    pub type_name: str,
+    pub fields: Vec<StructField>,
+}
+
+@derive(Eq, Show)
+pub struct ComprehensionExpr {
+    pub iter_range: Expr,
+    pub iter_var: str,
+    pub accu_var: str,
+    pub accu_init: Expr,
+    pub loop_cond: Expr,
+    pub loop_step: Expr,
+    pub result: Expr,
+}
+
+/// Returns the qualified name segments if `expr` is a plain identifier or chain of
+/// non-test field selects (`a.b.c` -> `["a", "b", "c"]`), else `.None`.
+pub fn Expr.qualified_segments(expr: Expr) -> Option<Vec<str>> {
+    let rev: Vec<str> = []
+    let cur: Expr = expr.clone()
+    loop {
+        match cur.kind {
+            .Ident(name) => {
+                rev.push(name.clone())
+                break
+            },
+            .Select(sel) => {
+                if sel.test_only {
+                    return .None
+                }
+                rev.push(sel.field.clone())
+                cur = sel.operand.get()
+            },
+            _ => return .None,
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(rev.len())
+    let i: u64 = rev.len()
+    while i > 0 {
+        i = i - 1
+        out.push(rev[i].clone())
+    }
+    .Some(move out)
+}
+
+/// Free variables and functions referenced by a compiled `Program`.
+@derive(Eq, Show)
+pub struct ProgramReferences {
+    pub variables: Vec<str>,
+    pub functions: Vec<str>,
+}
+
+pub fn ProgramReferences.has_variable(r: ProgramReferences, name: str) -> bool {
+    for v in r.variables {
+        if v == name { return true }
+    }
+    false
+}
+
+pub fn ProgramReferences.has_function(r: ProgramReferences, name: str) -> bool {
+    for f in r.functions {
+        if f == name { return true }
+    }
+    false
+}
+
+priv fn push_unique(mut list: Vec<str>, name: str) {
+    for item in list {
+        if item == name { return }
+    }
+    list.push(name.clone())
+}
+
+priv fn is_bound(bound: [str], name: str) -> bool {
+    for b in bound {
+        if b == name { return true }
+    }
+    false
+}
+
+priv fn is_builtin_type_ident(name: str) -> bool {
+    name == "int" || name == "uint" || name == "double" || name == "bool"
+        || name == "string" || name == "bytes" || name == "list" || name == "map"
+        || name == "null_type" || name == "type"
+}
+
+priv fn collect_refs(expr: Expr, mut bound: Vec<str>, mut vars: Vec<str>, mut fns: Vec<str>) {
+    match expr.kind {
+        .Literal(_) => {},
+        .Ident(name) => {
+            let clean: str = if name.starts_with(".") {
+                name[1..name.len()].clone()
+            } else {
+                name.clone()
+            }
+            let absolute: bool = name.starts_with(".")
+            if !is_builtin_type_ident(clean) && (absolute || !is_bound(bound.view_of(), clean)) {
+                push_unique(mut vars, clean)
+            }
+        },
+        .Select(sel) => {
+            collect_refs(sel.operand.view(), mut bound, mut vars, mut fns)
+        },
+        .Call(call) => {
+            let clean_fn: str = if call.func_name.starts_with(".") {
+                call.func_name[1..call.func_name.len()].clone()
+            } else {
+                call.func_name.clone()
+            }
+            push_unique(mut fns, clean_fn)
+            if call.target is .Some(tgt) {
+                collect_refs(tgt.view(), mut bound, mut vars, mut fns)
+            }
+            for a in call.args {
+                collect_refs(a, mut bound, mut vars, mut fns)
+            }
+        },
+        .List(elems) => {
+            for e in elems {
+                collect_refs(e, mut bound, mut vars, mut fns)
+            }
+        },
+        .Map(entries) => {
+            for entry in entries {
+                collect_refs(entry.key, mut bound, mut vars, mut fns)
+                collect_refs(entry.value, mut bound, mut vars, mut fns)
+            }
+        },
+        .Struct(st) => {
+            for f in st.fields {
+                collect_refs(f.value, mut bound, mut vars, mut fns)
+            }
+        },
+        .Comprehension(comp_box) => {
+            let comp: view ComprehensionExpr = comp_box.view()
+            collect_refs(comp.iter_range, mut bound, mut vars, mut fns)
+            collect_refs(comp.accu_init, mut bound, mut vars, mut fns)
+            let saved_len: u64 = bound.len()
+            bound.push(comp.accu_var.clone())
+            bound.push(comp.iter_var.clone())
+            collect_refs(comp.loop_cond, mut bound, mut vars, mut fns)
+            collect_refs(comp.loop_step, mut bound, mut vars, mut fns)
+            // `result` sees accumulator, not loop variable
+            bound.truncate(saved_len + 1)
+            collect_refs(comp.result, mut bound, mut vars, mut fns)
+            bound.truncate(saved_len)
+        },
+    }
+}
+
+pub fn collect_references(expr: Expr) -> ProgramReferences {
+    let bound: Vec<str> = []
+    let vars: Vec<str> = []
+    let fns: Vec<str> = []
+    collect_refs(expr, mut bound, mut vars, mut fns)
+    ProgramReferences { variables: move vars, functions: move fns }
+}

@@ -1,0 +1,10 @@
+/// Google Common Expression Language (CEL) parser and interpreter in pure Blood.
+/// Zero capabilities (`caps: []`), zero `unsafe`, compatible with native, VM, and Wasm.
+Package {
+    name: "cel"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "regex", source: .Blood }
+    ]
+}

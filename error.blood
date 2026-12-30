@@ -1,0 +1,86 @@
+/// Typed parse and execution errors for Google CEL.
+namespace cel
+
+/// A single syntax or macro-expansion error with 1-based line and column.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub line: u64,
+    pub col: u64,
+    pub offset: u64,
+    pub message: str,
+}
+
+/// Collection of one or more parse errors returned by `compile`.
+@derive(Eq, Show)
+pub struct ParseErrors {
+    pub errors: Vec<ParseError>,
+}
+
+pub fn ParseErrors.single(line: u64, col: u64, offset: u64, message: str) -> ParseErrors {
+    let errors: Vec<ParseError> = [ParseError { line, col, offset, message: message.clone() }]
+    ParseErrors { errors }
+}
+
+pub fn ParseErrors.is_empty(e: ParseErrors) -> bool {
+    e.errors.is_empty()
+}
+
+pub fn ParseErrors.len(e: ParseErrors) -> u64 {
+    e.errors.len()
+}
+
+/// Typed runtime execution errors following the CEL specification and `cel-rust`.
+@derive(Eq, Show)
+pub enum ExecError {
+    DivisionByZero,
+    RemainderByZero,
+    Overflow { op: str, detail: str },
+    IndexOutOfBounds { index: str },
+    NoSuchKey { key: str },
+    UndeclaredReference { name: str },
+    NoSuchOverload { function: str, arg_types: Vec<str>, is_member: bool },
+    UnexpectedType { got: str, want: str },
+    UnsupportedKeyType { got: str },
+    DuplicateKey { key: str },
+    FunctionError { function: str, message: str },
+    ValuesNotComparable { lhs_type: str, rhs_type: str },
+    UnsupportedOperator { op: str, detail: str },
+    InvalidArgumentCount { expected: u64, actual: u64 },
+    StepBudgetExceeded { limit: u64 },
+    IterationBudgetExceeded { limit: u64 },
+    DepthExceeded { limit: u64 },
+    InternalError { message: str },
+}
+
+/// Fatal errors abort evaluation as a whole and are never absorbed by
+/// `&&`, `||`, `all()`, `exists()`, or `@not_strictly_false`.
+pub fn ExecError.is_fatal(e: ExecError) -> bool {
+    match e {
+        .StepBudgetExceeded { .. } => true,
+        .IterationBudgetExceeded { .. } => true,
+        .DepthExceeded { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn ExecError.no_such_overload(function: str, move arg_types: Vec<str>, is_member: bool) -> ExecError {
+    ExecError.NoSuchOverload {
+        function: function.clone(),
+        arg_types: move arg_types,
+        is_member,
+    }
+}
+
+pub fn ExecError.function_error(function: str, message: str) -> ExecError {
+    ExecError.FunctionError {
+        function: function.clone(),
+        message: message.clone(),
+    }
+}
+
+/// Combined error returned by one-shot `eval`.
+@derive(Eq, Show)
+pub enum CelError {
+    Parse(ParseErrors),
+    Exec(ExecError),
+}
