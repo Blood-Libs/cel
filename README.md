@@ -1,7 +1,7 @@
 # `cel` — Google Common Expression Language (CEL) for Blood `v0.0.26`
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/cel@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/cel@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 A pure, non-Turing-complete Google Common Expression Language (CEL) parser and evaluator
@@ -175,24 +175,25 @@ blood lint
 ```
 
 <!-- blood-libs:benchmarks:start -->
-## Benchmarks (Blood `v0.0.26` vs Rust `1.101`)
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `cel-rust/cel-rust` 0.16.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`4899110383177890573`), ABBA interleaving, and `5×` liveness gates. Full harness and all 14 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `cel-rust/cel-rust` 0.16.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`4899110383177890573`), ABBA interleaving, and `5×` liveness gates. Full harness and all 22 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Compile 12 realistic authorization CEL expressions (`all`/`exists`/`filter`/`map`, `matches` regex, lists/maps, arithmetic, ternaries) and evaluate all 12 across 150 contexts (1,800 evaluations).
 
 | Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
 |---|---:|---:|---|
-| **Native x86_64 speed** (median, 15 ABBA) | 4.333 ms/call | 5.845 ms/call | **Blood 1.35× faster** |
-| **Native Peak RSS** (`/usr/bin/time -v`) | 2972 KiB | 5176 KiB | -43% |
-| **Native ELF binary** (stripped release) | 1146.7 KiB | 2919.2 KiB | -61% |
-| **Release build time** (cold) | 8.7s | 24.6s | 2.8× faster Blood build |
-| **WASM32 speed** (Node V8, 0 host imports) | 10.427 ms/call | 11.025 ms/call | **Blood 1.06× faster** |
-| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 919.9 KiB / **334.7 KiB** | 1918.8 KiB / 584.4 KiB | -43% gzip |
-| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 601.6 KiB / **260.7 KiB** | 1386.8 KiB / 493.5 KiB | -47% gzip |
-| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=25 executed=25 passed=25 failed=0 skipped=0 refused=0` (2.99s) | — | 0 failed, 0 refused |
+| **Native x86_64 speed** (median, 15 ABBA) | 1.666 ms/call | 5.815 ms/call | **Blood 3.49× faster** |
+| **`v0.1.0` → `v0.2.0` speedup** | `4.333 ms` → **`1.666 ms`** | — | **2.60× faster** (2.82× in WASM) |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2764 KiB | 5060 KiB | -45% |
+| **Native ELF binary** (stripped release) | 1165.8 KiB | 2919.2 KiB | -60% |
+| **Release build time** (cold) | 6.6s | 16.5s | 2.5× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 3.698 ms/call | 10.977 ms/call | **Blood 2.97× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 935.9 KiB / **340.9 KiB** | 1918.8 KiB / 584.4 KiB | -42% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 611.5 KiB / **264.9 KiB** | 1386.8 KiB / 493.5 KiB | -46% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=29 executed=29 passed=29 failed=0 skipped=0 refused=0` (3.98s) | — | 0 failed, 0 refused |
 
-> **Honest note:** Blood is faster than Rust on both Native (1.35×) and WASM32 (1.06×), with 43% lower Peak RSS, 61% smaller native binary, and 47% smaller `wasm-opt -Oz` gzipped WASM. (Rust `chrono` feature disabled to keep Rust freestanding in WASM32; workload uses non-timestamp expressions.)
+> **Honest note:** In `v0.2.0`, comprehension/evaluator optimizations and compiled-regex caching delivered a **2.60× speedup** (`4.333 ms` → `1.666 ms`), putting Blood **3.49× faster natively** and **2.97× faster in WASM32**, with 45% lower RSS, 60% smaller ELF, and 46% smaller `Oz` gzipped WASM. (Rust `chrono` feature disabled to keep Rust freestanding in WASM32; workload uses non-timestamp expressions.)
 <!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
