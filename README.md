@@ -1,8 +1,18 @@
 # `cel` — Google Common Expression Language (CEL) for Blood `v0.0.26`
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/cel@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/cel/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/cel/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/cel@v0.2.0`
+> **Docs & Benchmarks:** [blood-libs.github.io/cel/](https://blood-libs.github.io/cel/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Parsers, Queries & Languages
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 1.666 ms | 5.815 ms | **Blood 3.49× faster** |
+| WASM32 `Oz` gz | 264.9 KiB | 493.5 KiB | -46% |
+| Native ELF / RSS | 1165.8 KiB / 2764 KiB | 2919.2 KiB / 5060 KiB | -60% ELF |
+| LLVM Tests | 29/29 passed (3.98s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 A pure, non-Turing-complete Google Common Expression Language (CEL) parser and evaluator
 written idiomatically in Blood `v0.0.26`, ported from [`cel-rust/cel-rust`](https://github.com/cel-rust/cel-rust)
@@ -29,7 +39,7 @@ Package {
     version: "0.1.0",
     caps: [],
     deps: [
-        Dep { name: "cel", source: .Git { url: "https://github.com/blood-libs/cel.git", tag: "v0.1.0" } },
+        Dep { name: "cel", source: .Git { url: "https://github.com/Blood-Libs/cel.git", tag: "v0.2.0" } },
     ],
 }
 ```
@@ -177,7 +187,7 @@ blood lint
 <!-- blood-libs:benchmarks:start -->
 ## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `cel-rust/cel-rust` 0.16.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`4899110383177890573`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `cel-rust/cel-rust` 0.16.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`4899110383177890573`), ABBA interleaving, and `5×` liveness gates. Full harness and all 340 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Compile 12 realistic authorization CEL expressions (`all`/`exists`/`filter`/`map`, `matches` regex, lists/maps, arithmetic, ternaries) and evaluate all 12 across 150 contexts (1,800 evaluations).
 
