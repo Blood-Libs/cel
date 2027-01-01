@@ -29,3 +29,6 @@
 - `stdlib.blood` (427 LOC, 5 pub fn, 0 pub types)
 - `time.blood` (908 LOC, 5 pub fn, 6 pub types)
 - `value.blood` (798 LOC, 13 pub fn, 7 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
